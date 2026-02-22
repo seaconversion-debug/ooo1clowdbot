@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ai_content_engine.models import ContentAsset
-from ai_content_engine.publish_queue import PublishQueue, process_queue_once
+from ai_content_engine.publish_queue import PublishQueue, classify_root_cause, process_queue_once
 
 
 class FakeConnector:
@@ -139,6 +139,38 @@ class PublishQueueTests(unittest.TestCase):
             stats = queue.stats()
             self.assertEqual(stats["dead_letter"], 0)
             self.assertEqual(stats["queued"], 1)
+
+    def test_dead_letter_has_root_cause_and_bulk_requeue(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            queue = PublishQueue(Path(temp_dir) / "queue.db")
+            queue.enqueue_assets(
+                assets=[self._asset("instagram"), self._asset("instagram", "2")],
+                target_platforms=["instagram"],
+                max_attempts=1,
+            )
+            process_queue_once(
+                queue=queue,
+                connectors={},
+                dry_run=False,
+                retry_base_seconds=0,
+                retry_max_seconds=0,
+            )
+            dead_letters = queue.list_dead_letters(limit=10)
+            self.assertGreaterEqual(len(dead_letters), 1)
+            self.assertTrue(all(item.root_cause for item in dead_letters))
+            breakdown = queue.dead_letter_breakdown()
+            self.assertIn("connector_missing", breakdown)
+            summary = queue.requeue_dead_letters_bulk(limit=10, root_cause="connector_missing")
+            self.assertGreaterEqual(summary["requeued"], 1)
+            self.assertEqual(queue.dead_letter_count(), 0)
+
+    def test_classify_root_cause(self) -> None:
+        cause, _action, recoverable = classify_root_cause("429 too many requests")
+        self.assertEqual(cause, "rate_limit")
+        self.assertTrue(recoverable)
+        cause2, _action2, recoverable2 = classify_root_cause("No connector configured for platform")
+        self.assertEqual(cause2, "connector_missing")
+        self.assertFalse(recoverable2)
 
     def test_rate_limit_applies_sleep_in_live_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

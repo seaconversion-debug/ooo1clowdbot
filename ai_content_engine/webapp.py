@@ -247,6 +247,13 @@ class AdminRequeuePayload(BaseModel):
     queue_db: str = ADMIN_DEFAULT_QUEUE_DB
 
 
+class AdminBulkRequeuePayload(BaseModel):
+    queue_db: str = ADMIN_DEFAULT_QUEUE_DB
+    limit: int = Field(default=50, ge=1)
+    root_cause: str = ""
+    only_recoverable: bool = False
+
+
 def _serialize_admin_job(job) -> dict[str, Any]:  # noqa: ANN001
     payload = job.payload if isinstance(job.payload, dict) else {}
     return {
@@ -276,6 +283,9 @@ def _serialize_dead_letter(job) -> dict[str, Any]:  # noqa: ANN001
         "last_error": job.last_error,
         "asset_id": payload.get("asset_id", ""),
         "idempotency_key": job.idempotency_key,
+        "root_cause": job.root_cause,
+        "recommended_action": job.recommended_action,
+        "is_recoverable": job.is_recoverable,
     }
 
 
@@ -293,19 +303,31 @@ def _admin_state(
     jobs_limit: int = 50,
     dead_limit: int = 50,
     status_filter: str = "",
+    dead_root_cause: str = "",
+    dead_only_recoverable: bool = False,
 ) -> dict[str, Any]:
     queue = PublishQueue(Path(queue_db))
     statuses = [status_filter] if status_filter else None
     jobs = [_serialize_admin_job(job) for job in queue.list_jobs(limit=jobs_limit, statuses=statuses)]
-    dead_letters = [_serialize_dead_letter(job) for job in queue.list_dead_letters(limit=dead_limit)]
+    dead_letters = [
+        _serialize_dead_letter(job)
+        for job in queue.list_dead_letters(
+            limit=dead_limit,
+            root_cause=dead_root_cause,
+            only_recoverable=dead_only_recoverable,
+        )
+    ]
     return {
         "queue_db": queue_db,
         "stats": queue.stats(),
         "jobs": jobs,
         "dead_letters": dead_letters,
+        "dead_letter_breakdown": queue.dead_letter_breakdown(),
         "status_filter": status_filter,
         "jobs_limit": jobs_limit,
         "dead_limit": dead_limit,
+        "dead_root_cause": dead_root_cause,
+        "dead_only_recoverable": dead_only_recoverable,
     }
 
 
@@ -325,6 +347,9 @@ def _render_admin_html(
     message: str = "",
 ) -> str:
     stats = state.get("stats", {})
+    dead_breakdown = state.get("dead_letter_breakdown", {})
+    current_dead_cause = state.get("dead_root_cause", "")
+    current_dead_only_recoverable = bool(state.get("dead_only_recoverable", False))
     jobs_rows = []
     for job in state.get("jobs", []):
         jobs_rows.append(
@@ -355,8 +380,10 @@ def _render_admin_html(
             f"<td>{html.escape(item['platform'])}</td>"
             f"<td>{item['attempts']}/{item['max_attempts']}</td>"
             f"<td>{html.escape(str(item['asset_id']))}</td>"
+            f"<td>{html.escape(str(item.get('root_cause', 'unknown')))}</td>"
+            f"<td>{'yes' if item.get('is_recoverable') else 'no'}</td>"
             f"<td>{html.escape(item['failed_at'])}</td>"
-            f"<td>{html.escape(item['last_error'])}</td>"
+            f"<td>{html.escape(item['last_error'])}<br /><small>{html.escape(item.get('recommended_action', ''))}</small></td>"
             "<td>"
             f"<form method='post' action='/admin/requeue-dead-letter/{item['id']}'>"
             f"<input type='hidden' name='queue_db' value='{html.escape(state['queue_db'])}' />"
@@ -369,13 +396,15 @@ def _render_admin_html(
             f"<input type='hidden' name='retry_base_seconds' value='{retry_base_seconds}' />"
             f"<input type='hidden' name='retry_max_seconds' value='{retry_max_seconds}' />"
             f"<input type='hidden' name='live' value='{'on' if live else ''}' />"
+            f"<input type='hidden' name='dead_root_cause' value='{html.escape(current_dead_cause)}' />"
+            f"<input type='hidden' name='dead_only_recoverable' value='{'on' if current_dead_only_recoverable else ''}' />"
             f"{dead_token_hidden}"
             "<button type='submit'>Requeue</button>"
             "</form>"
             "</td>"
             "</tr>"
         )
-    dead_table = "".join(dead_rows) or "<tr><td colspan='8'>No dead-letter jobs</td></tr>"
+    dead_table = "".join(dead_rows) or "<tr><td colspan='10'>No dead-letter jobs</td></tr>"
 
     message_html = (
         f"<div style='background:#eef7ff;border:1px solid #a7d1f7;padding:8px;margin-bottom:12px;'>"
@@ -390,6 +419,17 @@ def _render_admin_html(
         else ""
     )
     refresh_href = f"/admin?admin_token={html.escape(admin_token)}" if admin_token else "/admin"
+    recoverable_checked = "checked" if current_dead_only_recoverable else ""
+
+    breakdown_items = "".join(
+        f"<li>{html.escape(cause)}: {count}</li>"
+        for cause, count in dead_breakdown.items()
+    ) or "<li>No dead-letter causes yet</li>"
+    cause_options = ["<option value=''>all causes</option>"]
+    for cause in dead_breakdown.keys():
+        selected = "selected" if cause == current_dead_cause else ""
+        cause_options.append(f"<option value='{html.escape(cause)}' {selected}>{html.escape(cause)}</option>")
+    cause_options_html = "".join(cause_options)
 
     return f"""
 <!doctype html>
@@ -458,8 +498,49 @@ def _render_admin_html(
 
     <div class="section">
       <h2>Dead-letter queue</h2>
+      <p><b>Cause breakdown:</b></p>
+      <ul>{breakdown_items}</ul>
+      <form method="post" action="/admin/requeue-dead-letter-bulk">
+        {admin_token_hidden}
+        <input type='hidden' name='queue_db' value='{html.escape(state['queue_db'])}' />
+        <input type='hidden' name='queue_log' value='{html.escape(queue_log)}' />
+        <input type='hidden' name='platforms' value='{html.escape(platforms)}' />
+        <input type='hidden' name='provider' value='{html.escape(provider)}' />
+        <input type='hidden' name='limit' value='{limit}' />
+        <input type='hidden' name='batch_size' value='{batch_size}' />
+        <input type='hidden' name='rate_limit_per_second' value='{rate_limit_per_second}' />
+        <input type='hidden' name='retry_base_seconds' value='{retry_base_seconds}' />
+        <input type='hidden' name='retry_max_seconds' value='{retry_max_seconds}' />
+        <input type='hidden' name='live' value='{'on' if live else ''}' />
+        <input type='hidden' name='dead_root_cause' value='{html.escape(current_dead_cause)}' />
+        <input type='hidden' name='dead_only_recoverable' value='{'on' if current_dead_only_recoverable else ''}' />
+        <label>Root cause filter</label>
+        <select name="root_cause">{cause_options_html}</select>
+        <label>Bulk limit</label>
+        <input type="number" min="1" name="bulk_limit" value="50" />
+        <label><input type="checkbox" name="only_recoverable" {recoverable_checked} /> only recoverable causes</label>
+        <button type="submit">Requeue filtered dead-letter jobs</button>
+      </form>
+      <form method="post" action="/admin/requeue-dead-letter-bulk" style="margin-top:8px;">
+        {admin_token_hidden}
+        <input type='hidden' name='queue_db' value='{html.escape(state['queue_db'])}' />
+        <input type='hidden' name='queue_log' value='{html.escape(queue_log)}' />
+        <input type='hidden' name='platforms' value='{html.escape(platforms)}' />
+        <input type='hidden' name='provider' value='{html.escape(provider)}' />
+        <input type='hidden' name='limit' value='{limit}' />
+        <input type='hidden' name='batch_size' value='{batch_size}' />
+        <input type='hidden' name='rate_limit_per_second' value='{rate_limit_per_second}' />
+        <input type='hidden' name='retry_base_seconds' value='{retry_base_seconds}' />
+        <input type='hidden' name='retry_max_seconds' value='{retry_max_seconds}' />
+        <input type='hidden' name='live' value='{'on' if live else ''}' />
+        <input type='hidden' name='dead_root_cause' value='{html.escape(current_dead_cause)}' />
+        <input type='hidden' name='dead_only_recoverable' value='{'on' if current_dead_only_recoverable else ''}' />
+        <input type='hidden' name='bulk_limit' value='100' />
+        <input type='hidden' name='only_recoverable' value='on' />
+        <button type="submit">Auto-reanimate recoverable dead letters</button>
+      </form>
       <table>
-        <thead><tr><th>ID</th><th>Original job</th><th>Platform</th><th>Attempts</th><th>Asset</th><th>Failed at</th><th>Error</th><th>Action</th></tr></thead>
+        <thead><tr><th>ID</th><th>Original job</th><th>Platform</th><th>Attempts</th><th>Asset</th><th>Root cause</th><th>Recoverable</th><th>Failed at</th><th>Error / action</th><th>Action</th></tr></thead>
         <tbody>{dead_table}</tbody>
       </table>
     </div>
@@ -769,9 +850,15 @@ def admin_panel(
     rate_limit_per_second: float = Query(default=0.0, ge=0),
     retry_base_seconds: int = Query(default=5, ge=0),
     retry_max_seconds: int = Query(default=300, ge=0),
+    dead_root_cause: str = Query(default=""),
+    dead_only_recoverable: bool = Query(default=False),
     auth: dict[str, Any] = Depends(require_admin_auth),
 ) -> HTMLResponse:
-    state = _admin_state(queue_db=queue_db)
+    state = _admin_state(
+        queue_db=queue_db,
+        dead_root_cause=dead_root_cause,
+        dead_only_recoverable=dead_only_recoverable,
+    )
     return HTMLResponse(
         _render_admin_html(
             state=state,
@@ -857,11 +944,17 @@ def admin_requeue_dead_letter(
     rate_limit_per_second: float = Form(0),
     retry_base_seconds: int = Form(5),
     retry_max_seconds: int = Form(300),
+    dead_root_cause: str = Form(""),
+    dead_only_recoverable: str | None = Form(default=None),
     auth: dict[str, Any] = Depends(require_admin_auth),
 ) -> HTMLResponse:
     queue = PublishQueue(Path(queue_db))
     ok, message = queue.requeue_dead_letter(dead_letter_id)
-    state = _admin_state(queue_db=queue_db)
+    state = _admin_state(
+        queue_db=queue_db,
+        dead_root_cause=dead_root_cause,
+        dead_only_recoverable=dead_only_recoverable is not None and dead_only_recoverable != "",
+    )
     provider_value = provider if provider in ("auto", "n8n", "make", "generic") else "auto"
     full_message = f"{'OK' if ok else 'ERROR'}: {message}"
     return HTMLResponse(
@@ -882,15 +975,80 @@ def admin_requeue_dead_letter(
     )
 
 
+@app.post("/admin/requeue-dead-letter-bulk", response_class=HTMLResponse)
+def admin_requeue_dead_letter_bulk(
+    queue_db: str = Form(ADMIN_DEFAULT_QUEUE_DB),
+    queue_log: str = Form(ADMIN_DEFAULT_QUEUE_LOG),
+    platforms: str = Form(ADMIN_DEFAULT_PLATFORMS),
+    provider: str = Form("auto"),
+    live: str | None = Form(default=None),
+    limit: int = Form(50),
+    batch_size: int = Form(20),
+    rate_limit_per_second: float = Form(0),
+    retry_base_seconds: int = Form(5),
+    retry_max_seconds: int = Form(300),
+    bulk_limit: int = Form(50),
+    root_cause: str = Form(""),
+    only_recoverable: str | None = Form(default=None),
+    dead_root_cause: str = Form(""),
+    dead_only_recoverable: str | None = Form(default=None),
+    auth: dict[str, Any] = Depends(require_admin_auth),
+) -> HTMLResponse:
+    queue = PublishQueue(Path(queue_db))
+    summary = queue.requeue_dead_letters_bulk(
+        limit=max(1, int(bulk_limit)),
+        root_cause=root_cause,
+        only_recoverable=only_recoverable is not None and only_recoverable != "",
+    )
+    message = (
+        "Bulk requeue finished: "
+        f"attempted={summary['attempted']} requeued={summary['requeued']} failed={summary['failed']}"
+    )
+    state = _admin_state(
+        queue_db=queue_db,
+        dead_root_cause=dead_root_cause or root_cause,
+        dead_only_recoverable=(
+            dead_only_recoverable is not None and dead_only_recoverable != ""
+        )
+        or (only_recoverable is not None and only_recoverable != ""),
+    )
+    provider_value = provider if provider in ("auto", "n8n", "make", "generic") else "auto"
+    return HTMLResponse(
+        _render_admin_html(
+            state=state,
+            queue_log=queue_log,
+            platforms=platforms,
+            provider=provider_value,
+            live=live is not None and live != "",
+            limit=max(1, int(limit)),
+            batch_size=max(1, int(batch_size)),
+            rate_limit_per_second=max(0.0, float(rate_limit_per_second)),
+            retry_base_seconds=max(0, int(retry_base_seconds)),
+            retry_max_seconds=max(0, int(retry_max_seconds)),
+            admin_token=str(auth.get("token", "")),
+            message=message,
+        )
+    )
+
+
 @app.get("/admin/api/state")
 def admin_api_state(
     queue_db: str = Query(default=ADMIN_DEFAULT_QUEUE_DB),
     jobs_limit: int = Query(default=50, ge=1),
     dead_limit: int = Query(default=50, ge=1),
     status: str = Query(default=""),
+    dead_root_cause: str = Query(default=""),
+    dead_only_recoverable: bool = Query(default=False),
     _auth: dict[str, Any] = Depends(require_admin_auth),
 ) -> JSONResponse:
-    state = _admin_state(queue_db=queue_db, jobs_limit=jobs_limit, dead_limit=dead_limit, status_filter=status)
+    state = _admin_state(
+        queue_db=queue_db,
+        jobs_limit=jobs_limit,
+        dead_limit=dead_limit,
+        status_filter=status,
+        dead_root_cause=dead_root_cause,
+        dead_only_recoverable=dead_only_recoverable,
+    )
     return JSONResponse(state)
 
 
@@ -922,6 +1080,21 @@ def admin_api_requeue_dead_letter(
         },
         status_code=200 if ok else 404,
     )
+
+
+@app.post("/admin/api/requeue-dead-letter-bulk")
+def admin_api_requeue_dead_letter_bulk(
+    payload: AdminBulkRequeuePayload,
+    _auth: dict[str, Any] = Depends(require_admin_auth),
+) -> JSONResponse:
+    queue = PublishQueue(Path(payload.queue_db))
+    summary = queue.requeue_dead_letters_bulk(
+        limit=payload.limit,
+        root_cause=payload.root_cause,
+        only_recoverable=payload.only_recoverable,
+    )
+    state = _admin_state(queue_db=payload.queue_db)
+    return JSONResponse({"summary": summary, "state": state})
 
 
 def build_parser() -> argparse.ArgumentParser:

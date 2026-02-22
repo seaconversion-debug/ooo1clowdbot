@@ -7,7 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from ai_content_engine.models import ContentAsset
-from ai_content_engine.publish_queue import PublishQueue
+from ai_content_engine.publish_queue import PublishQueue, process_queue_once
 from ai_content_engine.webapp import app
 
 
@@ -88,6 +88,46 @@ class AdminPanelTests(unittest.TestCase):
         body = response.json()
         self.assertIn("summary", body)
         self.assertEqual(body["summary"]["claimed"], 1)
+
+    def test_admin_api_bulk_requeue_dead_letter(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "queue.db"
+            queue = PublishQueue(db_path)
+            asset = ContentAsset(
+                id="instagram-1",
+                platform="instagram",
+                format="reel",
+                hook="Hook",
+                body="Body",
+                cta="CTA",
+                source_message="Message",
+            )
+            queue.enqueue_assets(assets=[asset], target_platforms=["instagram"], max_attempts=1)
+            process_queue_once(
+                queue=queue,
+                connectors={},
+                dry_run=False,
+                retry_base_seconds=0,
+                retry_max_seconds=0,
+            )
+            dead_letters = queue.list_dead_letters()
+            self.assertEqual(len(dead_letters), 1)
+
+            payload = {
+                "queue_db": str(db_path),
+                "limit": 10,
+                "root_cause": dead_letters[0].root_cause,
+                "only_recoverable": False,
+            }
+            response = self.client.post(
+                "/admin/api/requeue-dead-letter-bulk",
+                json=payload,
+                headers=self.headers,
+            )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIn("summary", body)
+        self.assertGreaterEqual(body["summary"]["requeued"], 1)
 
     def test_admin_requires_auth(self) -> None:
         response = self.client.get("/admin")

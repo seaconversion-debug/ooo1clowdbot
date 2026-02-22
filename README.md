@@ -69,6 +69,7 @@ python3 -m ai_content_engine.cli \
 2. **CTA-router за наміром** — `intent` + `cta_route` для кожного asset
 3. **24h review tasks** — файл `review_tasks.csv` для пост-публікаційного циклу
 4. **Activation filter** — можна активувати лише top-K або score-threshold активи
+5. **DLQ root-cause tagging + auto-reanimation** — авто-класифікація причин падіння та bulk requeue
 
 CLI приклад:
 
@@ -108,6 +109,8 @@ python3 -m ai_content_engine.webapp --host 0.0.0.0 --port 8000
 - Таблиця dead-letter jobs
 - Кнопка `Process queue once` з live/dry-run параметрами
 - Кнопка `Requeue` для кожного dead-letter job
+- Root-cause breakdown для DLQ
+- Bulk action: `Auto-reanimate recoverable dead letters`
 
 ### Захист адмін-панелі (token/basic auth)
 
@@ -146,6 +149,7 @@ JSON API для адмінки:
 - `GET /admin/api/state`
 - `POST /admin/api/process-queue`
 - `POST /admin/api/requeue-dead-letter/{dead_letter_id}`
+- `POST /admin/api/requeue-dead-letter-bulk`
 
 ## Режим з OpenAI
 

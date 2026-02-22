@@ -4,6 +4,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import time
 from dataclasses import asdict, dataclass
@@ -21,6 +22,47 @@ def _utc_now() -> dt.datetime:
 
 def _iso(value: dt.datetime) -> str:
     return value.isoformat(timespec="seconds")
+
+
+RECOVERABLE_ROOT_CAUSES = {
+    "transient_network",
+    "rate_limit",
+    "provider_unavailable",
+    "temporary_failure",
+}
+
+
+def classify_root_cause(error: str) -> tuple[str, str, bool]:
+    lowered = (error or "").lower()
+    if "no connector configured" in lowered:
+        return (
+            "connector_missing",
+            "Configure webhook connector or provider mapping for this platform.",
+            False,
+        )
+    if any(token in lowered for token in ("unauthorized", "forbidden", "401", "403")):
+        return ("auth_error", "Rotate credentials and verify webhook authentication.", False)
+    if "429" in lowered or "rate limit" in lowered or "too many requests" in lowered:
+        return ("rate_limit", "Reduce throughput and retry with larger backoff.", True)
+    if re.search(r"\b5\d\d\b", lowered):
+        return ("provider_unavailable", "Provider is unstable, retry later.", True)
+    if any(
+        token in lowered
+        for token in (
+            "timed out",
+            "timeout",
+            "temporary failure",
+            "connection reset",
+            "connection aborted",
+            "name or service not known",
+            "dns",
+            "unreachable",
+        )
+    ):
+        return ("transient_network", "Retry after delay; monitor network reliability.", True)
+    if any(token in lowered for token in ("invalid", "validation", "bad request", "payload", "400")):
+        return ("payload_validation", "Fix payload schema/mapping before requeue.", False)
+    return ("unknown", "Manual inspection required before replay.", False)
 
 
 @dataclass(slots=True)
@@ -60,6 +102,9 @@ class DeadLetterJob:
     last_error: str
     failed_at: str
     idempotency_key: str
+    root_cause: str
+    recommended_action: str
+    is_recoverable: bool
 
 
 class PublishQueue:
@@ -103,6 +148,9 @@ class PublishQueue:
             last_error TEXT NOT NULL,
             failed_at TEXT NOT NULL,
             idempotency_key TEXT NOT NULL,
+            root_cause TEXT NOT NULL DEFAULT 'unknown',
+            recommended_action TEXT NOT NULL DEFAULT '',
+            is_recoverable INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         );
 
@@ -133,6 +181,18 @@ class PublishQueue:
                     "UPDATE publish_jobs SET idempotency_key=? WHERE id=?",
                     (f"legacy-{row['id']}", row["id"]),
                 )
+        if not self._column_exists(conn, "dead_letter_jobs", "root_cause"):
+            conn.execute(
+                "ALTER TABLE dead_letter_jobs ADD COLUMN root_cause TEXT NOT NULL DEFAULT 'unknown'"
+            )
+        if not self._column_exists(conn, "dead_letter_jobs", "recommended_action"):
+            conn.execute(
+                "ALTER TABLE dead_letter_jobs ADD COLUMN recommended_action TEXT NOT NULL DEFAULT ''"
+            )
+        if not self._column_exists(conn, "dead_letter_jobs", "is_recoverable"):
+            conn.execute(
+                "ALTER TABLE dead_letter_jobs ADD COLUMN is_recoverable INTEGER NOT NULL DEFAULT 0"
+            )
 
     @staticmethod
     def _serialize_asset_payload(asset: ContentAsset, target_platform: str) -> dict[str, Any]:
@@ -331,13 +391,15 @@ class PublishQueue:
 
     def _move_to_dead_letter(self, job: QueueJob, error: str) -> None:
         now = _iso(_utc_now())
+        root_cause, recommended_action, is_recoverable = classify_root_cause(error)
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO dead_letter_jobs (
                     original_job_id, platform, payload_json, attempts, max_attempts,
-                    last_error, failed_at, idempotency_key, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    last_error, failed_at, idempotency_key, root_cause, recommended_action,
+                    is_recoverable, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job.id,
@@ -348,22 +410,36 @@ class PublishQueue:
                     error[:1500],
                     now,
                     job.idempotency_key,
+                    root_cause,
+                    recommended_action[:500],
+                    1 if is_recoverable else 0,
                     now,
                 ),
             )
 
-    def list_dead_letters(self, limit: int = 100) -> list[DeadLetterJob]:
+    def list_dead_letters(
+        self,
+        limit: int = 100,
+        root_cause: str = "",
+        only_recoverable: bool = False,
+    ) -> list[DeadLetterJob]:
         if limit < 1:
             return []
+        query = "SELECT * FROM dead_letter_jobs"
+        params: list[Any] = []
+        where_parts: list[str] = []
+        if root_cause.strip():
+            where_parts.append("root_cause=?")
+            params.append(root_cause.strip())
+        if only_recoverable:
+            where_parts.append("is_recoverable=1")
+        if where_parts:
+            query += " WHERE " + " AND ".join(where_parts)
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM dead_letter_jobs
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            rows = conn.execute(query, tuple(params)).fetchall()
         return [
             DeadLetterJob(
                 id=int(row["id"]),
@@ -375,6 +451,9 @@ class PublishQueue:
                 last_error=str(row["last_error"]),
                 failed_at=str(row["failed_at"]),
                 idempotency_key=str(row["idempotency_key"]),
+                root_cause=str(row["root_cause"]),
+                recommended_action=str(row["recommended_action"]),
+                is_recoverable=bool(int(row["is_recoverable"])),
             )
             for row in rows
         ]
@@ -469,6 +548,59 @@ class PublishQueue:
 
             conn.execute("DELETE FROM dead_letter_jobs WHERE id=?", (dead_letter_id,))
             return True, f"dead_letter_id={dead_letter_id} requeued as job_id={target_job_id}"
+
+    def dead_letter_breakdown(self) -> dict[str, int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT root_cause, COUNT(*) AS cnt
+                FROM dead_letter_jobs
+                GROUP BY root_cause
+                ORDER BY cnt DESC
+                """
+            ).fetchall()
+        return {str(row["root_cause"]): int(row["cnt"]) for row in rows}
+
+    def requeue_dead_letters_bulk(
+        self,
+        *,
+        limit: int = 50,
+        root_cause: str = "",
+        only_recoverable: bool = False,
+    ) -> dict[str, int]:
+        if limit < 1:
+            return {"requested": 0, "attempted": 0, "requeued": 0, "failed": 0}
+
+        query = "SELECT id FROM dead_letter_jobs"
+        params: list[Any] = []
+        where_parts: list[str] = []
+        if root_cause.strip():
+            where_parts.append("root_cause=?")
+            params.append(root_cause.strip())
+        if only_recoverable:
+            where_parts.append("is_recoverable=1")
+        if where_parts:
+            query += " WHERE " + " AND ".join(where_parts)
+        query += " ORDER BY id ASC LIMIT ?"
+        params.append(limit)
+
+        with self._connect() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+        dead_letter_ids = [int(row["id"]) for row in rows]
+
+        summary = {
+            "requested": limit,
+            "attempted": len(dead_letter_ids),
+            "requeued": 0,
+            "failed": 0,
+        }
+        for dead_letter_id in dead_letter_ids:
+            ok, _message = self.requeue_dead_letter(dead_letter_id)
+            if ok:
+                summary["requeued"] += 1
+            else:
+                summary["failed"] += 1
+        return summary
 
 
 def compute_retry_delay_seconds(
