@@ -21,6 +21,7 @@ dependencies = [
 ai-content-engine = "ai_content_engine.cli:main"
 ai-content-engine-web = "ai_content_engine.webapp:main"
 ai-content-engine-queue-worker = "ai_content_engine.queue_worker:main"
+ai-content-engine-review-worker = "ai_content_engine.review_worker:main"
 
 [tool.setuptools]
 packages = ["ai_content_engine"]

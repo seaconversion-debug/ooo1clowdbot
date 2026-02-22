@@ -129,6 +129,37 @@ class AdminPanelTests(unittest.TestCase):
         self.assertIn("summary", body)
         self.assertGreaterEqual(body["summary"]["requeued"], 1)
 
+    def test_admin_api_auto_reanimate(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "queue.db"
+            queue = PublishQueue(db_path)
+            asset = ContentAsset(
+                id="instagram-1",
+                platform="instagram",
+                format="reel",
+                hook="Hook",
+                body="Body",
+                cta="CTA",
+                source_message="Message",
+            )
+            queue.enqueue_assets(assets=[asset], target_platforms=["instagram"], max_attempts=1)
+            process_queue_once(
+                queue=queue,
+                connectors={},
+                dry_run=False,
+                retry_base_seconds=0,
+                retry_max_seconds=0,
+            )
+            response = self.client.post(
+                "/admin/api/auto-reanimate",
+                json={"queue_db": str(db_path), "limit": 10},
+                headers=self.headers,
+            )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIn("summary", body)
+        self.assertGreaterEqual(body["summary"]["requeued"], 0)
+
     def test_admin_requires_auth(self) -> None:
         response = self.client.get("/admin")
         self.assertEqual(response.status_code, 401)

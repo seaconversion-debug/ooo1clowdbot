@@ -254,6 +254,11 @@ class AdminBulkRequeuePayload(BaseModel):
     only_recoverable: bool = False
 
 
+class AdminAutoReanimatePayload(BaseModel):
+    queue_db: str = ADMIN_DEFAULT_QUEUE_DB
+    limit: int = Field(default=100, ge=1)
+
+
 def _serialize_admin_job(job) -> dict[str, Any]:  # noqa: ANN001
     payload = job.payload if isinstance(job.payload, dict) else {}
     return {
@@ -1092,6 +1097,21 @@ def admin_api_requeue_dead_letter_bulk(
         limit=payload.limit,
         root_cause=payload.root_cause,
         only_recoverable=payload.only_recoverable,
+    )
+    state = _admin_state(queue_db=payload.queue_db)
+    return JSONResponse({"summary": summary, "state": state})
+
+
+@app.post("/admin/api/auto-reanimate")
+def admin_api_auto_reanimate(
+    payload: AdminAutoReanimatePayload,
+    _auth: dict[str, Any] = Depends(require_admin_auth),
+) -> JSONResponse:
+    queue = PublishQueue(Path(payload.queue_db))
+    summary = queue.requeue_dead_letters_bulk(
+        limit=payload.limit,
+        root_cause="",
+        only_recoverable=True,
     )
     state = _admin_state(queue_db=payload.queue_db)
     return JSONResponse({"summary": summary, "state": state})

@@ -70,6 +70,7 @@ python3 -m ai_content_engine.cli \
 3. **24h review tasks** — файл `review_tasks.csv` для пост-публікаційного циклу
 4. **Activation filter** — можна активувати лише top-K або score-threshold активи
 5. **DLQ root-cause tagging + auto-reanimation** — авто-класифікація причин падіння та bulk requeue
+6. **24h review bot + auto Variant B** — слабкі активи автоматично отримують покращений варіант
 
 CLI приклад:
 
@@ -150,6 +151,7 @@ JSON API для адмінки:
 - `POST /admin/api/process-queue`
 - `POST /admin/api/requeue-dead-letter/{dead_letter_id}`
 - `POST /admin/api/requeue-dead-letter-bulk`
+- `POST /admin/api/auto-reanimate`
 
 ## Режим з OpenAI
 
@@ -291,6 +293,34 @@ python3 -m ai_content_engine.cli \
 - Статуси jobs: `queued`, `processing`, `retry`, `success`, `failed`
 - Batch processing: обробка порціями (`--batch-size` / `--queue-batch-size`)
 - Rate-limit control (prod/live): `--rate-limit-per-second` / `--queue-rate-limit-per-second`
+
+## 24h Review Bot + Auto Variant B
+
+Механіка:
+
+1. Береться `content_plan.json` + файл метрик (`csv/json/jsonl`)
+2. Для due review задач оцінюється перформанс (leads / engagement / ctr)
+3. Якщо актив слабкий — автоматично генерується `Variant B`
+4. Опційно `Variant B` одразу ставиться в publish queue
+
+Запуск:
+
+```bash
+python3 -m ai_content_engine.review_worker \
+  --content-plan output/content_plan.json \
+  --metrics examples/metrics.csv \
+  --output-dir output/review_bot \
+  --auto-enqueue-variant-b \
+  --queue-db output/publish_queue.db \
+  --queue-platforms instagram,tiktok,linkedin,x
+```
+
+Результати:
+
+- `review_report.json`
+- `variant_assets.json`
+- `variant_assets.csv`
+- `content_plan_with_variants.json`
 
 ## Тести
 
