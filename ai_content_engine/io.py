@@ -24,6 +24,9 @@ def _assets_markdown(result: ContentEngineResult) -> str:
                 f"- Format: {asset.format}",
                 f"- Hook: {asset.hook}",
                 f"- CTA: {asset.cta}",
+                f"- Intent: {asset.intent}",
+                f"- CTA route: {asset.cta_route}",
+                f"- Predicted profit score: {asset.predicted_profit_score}",
                 "",
                 asset.body,
                 "",
@@ -78,9 +81,11 @@ def write_outputs(result: ContentEngineResult, output_dir: Path) -> dict[str, Pa
         "json": output_dir / "content_plan.json",
         "assets_markdown": output_dir / "assets.md",
         "packages_markdown": output_dir / "content_packages.md",
+        "asset_scores_csv": output_dir / "asset_scores.csv",
         "calendar_csv": output_dir / "calendar.csv",
         "lead_funnel_markdown": output_dir / "lead_funnel.md",
         "lead_attribution_csv": output_dir / "lead_attribution.csv",
+        "review_tasks_csv": output_dir / "review_tasks.csv",
     }
 
     paths["json"].write_text(
@@ -96,6 +101,30 @@ def write_outputs(result: ContentEngineResult, output_dir: Path) -> dict[str, Pa
         writer.writerow(["date", "platform", "asset_id", "objective"])
         for item in result.calendar:
             writer.writerow([item.date, item.platform, item.asset_id, item.objective])
+
+    with paths["asset_scores_csv"].open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "asset_id",
+                "platform",
+                "format",
+                "intent",
+                "cta_route",
+                "predicted_profit_score",
+            ]
+        )
+        for asset in result.assets:
+            writer.writerow(
+                [
+                    asset.id,
+                    asset.platform,
+                    asset.format,
+                    asset.intent,
+                    asset.cta_route,
+                    asset.predicted_profit_score,
+                ]
+            )
 
     with paths["lead_attribution_csv"].open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
@@ -120,6 +149,20 @@ def write_outputs(result: ContentEngineResult, output_dir: Path) -> dict[str, Pa
                     event.utm_campaign,
                     event.crm_stage,
                     event.email_stage,
+                ]
+            )
+
+    with paths["review_tasks_csv"].open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["asset_id", "review_at", "objective", "evaluation_rule", "action_if_low"])
+        for task in result.review_tasks:
+            writer.writerow(
+                [
+                    task.asset_id,
+                    task.review_at,
+                    task.objective,
+                    task.evaluation_rule,
+                    task.action_if_low,
                 ]
             )
 

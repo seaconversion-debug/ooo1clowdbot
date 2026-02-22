@@ -38,6 +38,8 @@ class WebAppTests(unittest.TestCase):
         self.assertIn("summary", data)
         self.assertIn("output_paths", data)
         self.assertIn("content_plan.json", data["output_paths"]["json"])
+        self.assertIn("active_assets_count", data)
+        self.assertIn("quick_wins", data)
 
 
 if __name__ == "__main__":

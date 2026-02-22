@@ -45,9 +45,11 @@ python3 -m ai_content_engine.cli \
 - `content_plan.json`
 - `assets.md`
 - `content_packages.md`
+- `asset_scores.csv`
 - `calendar.csv`
 - `lead_funnel.md`
 - `lead_attribution.csv`
+- `review_tasks.csv`
 
 ## Профіль пайплайну (вузли/доріжки/правила)
 
@@ -58,6 +60,26 @@ python3 -m ai_content_engine.cli \
 - lead attribution правилами (`utm_campaign`, `crm_stage`, `email_stage`)
 
 Через це можна швидко адаптувати MVP під іншу схему без переписування коду.
+
+## Quick wins (1–4 тижні) — вже в MVP
+
+Реалізовано:
+
+1. **Profit scoring активів** — кожен asset має `predicted_profit_score`
+2. **CTA-router за наміром** — `intent` + `cta_route` для кожного asset
+3. **24h review tasks** — файл `review_tasks.csv` для пост-публікаційного циклу
+4. **Activation filter** — можна активувати лише top-K або score-threshold активи
+
+CLI приклад:
+
+```bash
+python3 -m ai_content_engine.cli \
+  --input examples/long_form_transcript.txt \
+  --pipeline-profile pipeline_profile.yaml \
+  --top-k-assets 8 \
+  --score-threshold 1.2 \
+  --output-dir output
+```
 
 ## Веб-інтерфейс (FastAPI)
 

@@ -107,6 +107,20 @@ HOME_HTML = """
       </div>
 
       <fieldset>
+        <legend>Quick wins controls</legend>
+        <div class="grid">
+          <div>
+            <label>Top-K assets to activate (0 = all)</label>
+            <input type="number" min="0" name="top_k_assets" value="0" />
+          </div>
+          <div>
+            <label>Score threshold (predicted profit)</label>
+            <input type="number" min="0" step="0.1" name="score_threshold" value="0" />
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset>
         <legend>Auto publish (direct)</legend>
         <label><input type="checkbox" name="publish_buffer" /> Buffer</label>
         <label><input type="checkbox" name="publish_telegram" /> Telegram</label>
@@ -198,6 +212,8 @@ class GeneratePayload(BaseModel):
     lead_offer: str = "AI Content Engine checklist"
     output_dir: str = "output/web"
     pipeline_profile: str = "pipeline_profile.yaml"
+    top_k_assets: int = Field(default=0, ge=0)
+    score_threshold: float = Field(default=0.0, ge=0)
     publish_buffer: bool = False
     publish_telegram: bool = False
     publish_live: bool = False
@@ -261,6 +277,14 @@ def _serialize_dead_letter(job) -> dict[str, Any]:  # noqa: ANN001
         "asset_id": payload.get("asset_id", ""),
         "idempotency_key": job.idempotency_key,
     }
+
+
+def _select_active_assets(assets, *, top_k_assets: int, score_threshold: float):  # noqa: ANN001
+    filtered = [asset for asset in assets if asset.predicted_profit_score >= score_threshold]
+    ranked = sorted(filtered, key=lambda asset: asset.predicted_profit_score, reverse=True)
+    if top_k_assets > 0:
+        ranked = ranked[:top_k_assets]
+    return ranked
 
 
 def _admin_state(
@@ -462,6 +486,11 @@ def _run_generation(payload: GeneratePayload) -> dict:
     run_id = dt.datetime.now(dt.UTC).strftime("%Y%m%d-%H%M%S")
     output_dir = Path(payload.output_dir) / run_id
     paths = write_outputs(result=result, output_dir=output_dir)
+    active_assets = _select_active_assets(
+        result.assets,
+        top_k_assets=payload.top_k_assets,
+        score_threshold=payload.score_threshold,
+    )
 
     publish_data = None
     if payload.publish_buffer or payload.publish_telegram:
@@ -471,7 +500,7 @@ def _run_generation(payload: GeneratePayload) -> dict:
             dry_run=not payload.publish_live,
         )
         if publisher is not None:
-            report = publisher.publish_assets(result.assets)
+            report = publisher.publish_assets(active_assets)
             report.warnings.extend(warnings)
             publish_data = report.to_dict()
         elif warnings:
@@ -482,7 +511,7 @@ def _run_generation(payload: GeneratePayload) -> dict:
         queue_platforms = parse_platforms(payload.queue_platforms)
         queue = PublishQueue(Path(payload.queue_db))
         enqueue_report = queue.enqueue_assets_report(
-            assets=result.assets,
+            assets=active_assets,
             target_platforms=queue_platforms,
             max_attempts=payload.queue_max_attempts,
         )
@@ -522,10 +551,14 @@ def _run_generation(payload: GeneratePayload) -> dict:
         "summary": result.summary,
         "key_messages": result.key_messages,
         "assets_count": len(result.assets),
+        "active_assets_count": len(active_assets),
         "content_package_count": len(result.content_packages),
         "lead_attribution_events_count": len(result.lead_attribution_events),
         "calendar_items": len(result.calendar),
         "pipeline_profile_source": result.pipeline_profile.get("source", "unknown"),
+        "quick_wins": result.metadata.get("quick_wins", {}),
+        "top_k_assets": payload.top_k_assets,
+        "score_threshold": payload.score_threshold,
         "output_paths": {name: str(path) for name, path in paths.items()},
         "publish_report": publish_data,
         "queue_report": queue_report,
@@ -600,6 +633,21 @@ def _render_result_html(report: dict) -> str:
             f"<ul>{warnings_html}</ul>"
         )
 
+    top_assets_html = ""
+    top_assets = report.get("quick_wins", {}).get("top_scored_assets", [])
+    if top_assets:
+        rows = []
+        for item in top_assets:
+            rows.append(
+                "<li>"
+                f"{html.escape(item['asset_id'])} | "
+                f"{html.escape(item['platform'])}/{html.escape(item['format'])} | "
+                f"intent={html.escape(item['intent'])} | "
+                f"score={html.escape(str(item['predicted_profit_score']))}"
+                "</li>"
+            )
+        top_assets_html = "<h2>Quick wins: top scored assets</h2><ul>" + "".join(rows) + "</ul>"
+
     return f"""
 <!doctype html>
 <html>
@@ -607,8 +655,10 @@ def _render_result_html(report: dict) -> str:
   <body style="font-family: Arial, sans-serif; margin: 24px; max-width: 980px;">
     <h1>Generation completed</h1>
     <p><b>Summary:</b> {html.escape(report["summary"])}</p>
-    <p><b>Assets:</b> {report["assets_count"]} | <b>Packages:</b> {report.get("content_package_count", 0)} | <b>Attribution events:</b> {report.get("lead_attribution_events_count", 0)} | <b>Calendar items:</b> {report["calendar_items"]}</p>
+    <p><b>Assets:</b> {report["assets_count"]} | <b>Active assets:</b> {report.get("active_assets_count", 0)} | <b>Packages:</b> {report.get("content_package_count", 0)} | <b>Attribution events:</b> {report.get("lead_attribution_events_count", 0)} | <b>Calendar items:</b> {report["calendar_items"]}</p>
     <p><b>Pipeline profile:</b> <code>{html.escape(str(report.get("pipeline_profile_source", "unknown")))}</code></p>
+    <p><b>Quick-win filters:</b> top_k={report.get("top_k_assets", 0)}, score_threshold={report.get("score_threshold", 0)}</p>
+    {top_assets_html}
     <h2>Key messages</h2>
     <ul>{key_messages_html}</ul>
     <h2>Output files</h2>
@@ -651,6 +701,8 @@ def generate_form(
     lead_offer: str = Form("AI Content Engine checklist"),
     output_dir: str = Form("output/web"),
     pipeline_profile: str = Form("pipeline_profile.yaml"),
+    top_k_assets: int = Form(0),
+    score_threshold: float = Form(0),
     publish_buffer: str | None = Form(default=None),
     publish_telegram: str | None = Form(default=None),
     publish_live: str | None = Form(default=None),
@@ -678,6 +730,8 @@ def generate_form(
         lead_offer=lead_offer,
         output_dir=output_dir,
         pipeline_profile=pipeline_profile,
+        top_k_assets=max(0, int(top_k_assets)),
+        score_threshold=max(0.0, float(score_threshold)),
         publish_buffer=publish_buffer is not None,
         publish_telegram=publish_telegram is not None,
         publish_live=publish_live is not None,

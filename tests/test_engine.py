@@ -32,6 +32,8 @@ class HeuristicContentEngineTests(unittest.TestCase):
         self.assertGreaterEqual(len(result.key_messages), 1)
         self.assertGreaterEqual(len(result.content_packages), 3)
         self.assertEqual(len(result.lead_attribution_events), len(result.assets))
+        self.assertEqual(len(result.review_tasks), len(result.assets))
+        self.assertTrue(all(asset.predicted_profit_score > 0 for asset in result.assets))
         self.assertIn("source", result.pipeline_profile)
 
     def test_calendar_fits_window(self) -> None:

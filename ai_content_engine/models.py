@@ -21,6 +21,9 @@ class ContentAsset:
     body: str
     cta: str
     source_message: str
+    intent: str = "educate"
+    cta_route: str = "lead_form"
+    predicted_profit_score: float = 0.0
 
 
 @dataclass(slots=True)
@@ -68,6 +71,15 @@ class LeadAttributionEvent:
 
 
 @dataclass(slots=True)
+class ReviewTask:
+    asset_id: str
+    review_at: str
+    objective: str
+    evaluation_rule: str
+    action_if_low: str
+
+
+@dataclass(slots=True)
 class ContentEngineResult:
     summary: str
     key_messages: list[str]
@@ -77,6 +89,7 @@ class ContentEngineResult:
     content_packages: list[ContentPackage] = field(default_factory=list)
     lead_attribution_rules: list[LeadAttributionRule] = field(default_factory=list)
     lead_attribution_events: list[LeadAttributionEvent] = field(default_factory=list)
+    review_tasks: list[ReviewTask] = field(default_factory=list)
     pipeline_profile: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -90,6 +103,7 @@ class ContentEngineResult:
             "content_packages": [asdict(package) for package in self.content_packages],
             "lead_attribution_rules": [asdict(rule) for rule in self.lead_attribution_rules],
             "lead_attribution_events": [asdict(event) for event in self.lead_attribution_events],
+            "review_tasks": [asdict(task) for task in self.review_tasks],
             "pipeline_profile": self.pipeline_profile,
             "metadata": self.metadata,
         }

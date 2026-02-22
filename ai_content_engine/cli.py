@@ -11,6 +11,19 @@ from .publishers import build_publisher_from_env
 from .social_orchestration import build_social_connectors_from_env, parse_platforms
 
 
+def _select_assets_for_activation(
+    assets,
+    *,
+    top_k_assets: int,
+    score_threshold: float,
+):
+    filtered = [asset for asset in assets if asset.predicted_profit_score >= score_threshold]
+    ranked = sorted(filtered, key=lambda asset: asset.predicted_profit_score, reverse=True)
+    if top_k_assets > 0:
+        ranked = ranked[:top_k_assets]
+    return ranked
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ai-content-engine",
@@ -48,6 +61,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--publish-live",
         action="store_true",
         help="By default publishing works in dry-run mode. Use this flag for real API calls.",
+    )
+    parser.add_argument(
+        "--top-k-assets",
+        type=int,
+        default=0,
+        help="Quick win: only activate top-K scored assets for publish/queue (0 = all).",
+    )
+    parser.add_argument(
+        "--score-threshold",
+        type=float,
+        default=0.0,
+        help="Quick win: activate only assets with predicted score >= threshold.",
     )
     parser.add_argument(
         "--queue-platforms",
@@ -104,8 +129,28 @@ def main() -> None:
     print(f"Provider: {args.provider}")
     print(f"Pipeline profile source: {result.pipeline_profile.get('source', 'unknown')}")
     print(f"Summary: {result.summary}")
+    quick_wins = result.metadata.get("quick_wins", {})
+    top_assets = quick_wins.get("top_scored_assets", [])
+    if top_assets:
+        print("Top scored assets:")
+        for item in top_assets:
+            print(
+                f"- {item['asset_id']} ({item['platform']}/{item['format']}) "
+                f"intent={item['intent']} score={item['predicted_profit_score']}"
+            )
     for name, path in paths.items():
         print(f"{name}: {path}")
+
+    active_assets = _select_assets_for_activation(
+        result.assets,
+        top_k_assets=args.top_k_assets,
+        score_threshold=args.score_threshold,
+    )
+    print(
+        "Activation asset subset: "
+        f"{len(active_assets)}/{len(result.assets)} "
+        f"(top_k={args.top_k_assets}, score_threshold={args.score_threshold})"
+    )
 
     if args.publish_buffer or args.publish_telegram:
         publisher, warnings = build_publisher_from_env(
@@ -120,7 +165,7 @@ def main() -> None:
             print("Publishing skipped: no configured publisher available.")
             return
 
-        report = publisher.publish_assets(result.assets)
+        report = publisher.publish_assets(active_assets)
         report.warnings.extend(warnings)
         print(f"Publish dry-run: {report.dry_run}")
         for event in report.events:
@@ -135,7 +180,7 @@ def main() -> None:
 
         queue = PublishQueue(Path(args.queue_db))
         enqueue_report = queue.enqueue_assets_report(
-            assets=result.assets,
+            assets=active_assets,
             target_platforms=queue_platforms,
             max_attempts=args.queue_max_attempts,
         )

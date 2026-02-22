@@ -18,6 +18,7 @@ from .models import (
     LeadAttributionEvent,
     LeadAttributionRule,
     LeadFunnelStep,
+    ReviewTask,
 )
 from .pipeline_profile import load_pipeline_profile
 
@@ -50,6 +51,46 @@ SCORE_KEYWORDS = {
     "lead",
     "scale",
     "platform",
+}
+
+INTENT_KEYWORDS: dict[str, set[str]] = {
+    "pain_point": {"problem", "breaks", "fails", "struggle", "without", "manual"},
+    "system_design": {"system", "workflow", "framework", "process", "automation", "engine"},
+    "proof": {"case", "example", "result", "outcome", "proof", "improved"},
+    "offer": {"lead", "dm", "call", "checklist", "implementation", "audit"},
+}
+
+INTENT_PRIORITY = ("offer", "proof", "system_design", "pain_point")
+
+CTA_ROUTE_MAP = {
+    "pain_point": "lead_form",
+    "system_design": "dm_keyword",
+    "proof": "case_study",
+    "offer": "strategy_call",
+}
+
+PLATFORM_PROFIT_PRIOR = {
+    "instagram": 1.0,
+    "tiktok": 0.9,
+    "linkedin": 1.25,
+    "x": 1.1,
+    "telegram": 1.35,
+}
+
+FORMAT_PROFIT_PRIOR = {
+    "reel": 1.0,
+    "short_video": 0.95,
+    "carousel": 1.1,
+    "thought_post": 1.2,
+    "thread": 1.1,
+    "broadcast": 1.25,
+}
+
+INTENT_PROFIT_PRIOR = {
+    "pain_point": 1.0,
+    "system_design": 1.1,
+    "proof": 1.2,
+    "offer": 1.35,
 }
 
 
@@ -202,6 +243,80 @@ def _build_lead_attribution(
     return rules, events, summary
 
 
+def _infer_intent(text: str) -> str:
+    lowered = text.lower()
+    matched_scores: dict[str, int] = {intent: 0 for intent in INTENT_KEYWORDS}
+    for intent, keywords in INTENT_KEYWORDS.items():
+        for keyword in keywords:
+            if keyword in lowered:
+                matched_scores[intent] += 1
+    for intent in INTENT_PRIORITY:
+        if matched_scores.get(intent, 0) > 0:
+            return intent
+    return "system_design"
+
+
+def _route_cta(intent: str, platform: str) -> str:
+    route = CTA_ROUTE_MAP.get(intent, "lead_form")
+    if platform == "telegram":
+        return "telegram_dm"
+    return route
+
+
+def _predict_profit_score(
+    *,
+    platform: str,
+    asset_format: str,
+    intent: str,
+    message: str,
+    hook: str,
+) -> float:
+    platform_factor = PLATFORM_PROFIT_PRIOR.get(platform, 1.0)
+    format_factor = FORMAT_PROFIT_PRIOR.get(asset_format, 1.0)
+    intent_factor = INTENT_PROFIT_PRIOR.get(intent, 1.0)
+
+    message_factor = 0.7 + min(_score_sentence(message), 10) / 10.0
+    hook_len = len(hook.strip())
+    hook_factor = 1.05 if 35 <= hook_len <= 110 else 0.9
+    score = platform_factor * format_factor * intent_factor * message_factor * hook_factor
+    return round(score, 3)
+
+
+def _build_review_tasks(calendar: list[CalendarItem]) -> list[ReviewTask]:
+    tasks: list[ReviewTask] = []
+    for item in calendar:
+        review_date = dt.date.fromisoformat(item.date) + dt.timedelta(days=1)
+        objective = item.objective
+        tasks.append(
+            ReviewTask(
+                asset_id=item.asset_id,
+                review_at=f"{review_date.isoformat()}T12:00:00Z",
+                objective=objective,
+                evaluation_rule=(
+                    "Review after 24h: keep if leads > 0 or saves/shares above baseline; "
+                    "otherwise iterate hook+cta."
+                ),
+                action_if_low="Create Variant B with new hook and CTA route; republish next slot.",
+            )
+        )
+    return tasks
+
+
+def _top_scored_assets(assets: list[ContentAsset], limit: int = 5) -> list[dict[str, Any]]:
+    ranked = sorted(assets, key=lambda asset: asset.predicted_profit_score, reverse=True)
+    return [
+        {
+            "asset_id": asset.id,
+            "platform": asset.platform,
+            "format": asset.format,
+            "intent": asset.intent,
+            "cta_route": asset.cta_route,
+            "predicted_profit_score": asset.predicted_profit_score,
+        }
+        for asset in ranked[: max(1, limit)]
+    ]
+
+
 def _normalize_whitespace(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
@@ -276,13 +391,22 @@ def _build_body(
     )
 
 
-def _build_cta(context: CreatorContext, platform: str, index: int) -> str:
-    options = [
+def _build_cta(context: CreatorContext, platform: str, index: int, route: str) -> str:
+    routes = {
+        "lead_form": f"Get the {context.lead_offer} via lead form (link in profile).",
+        "dm_keyword": f"DM 'engine' to get the {context.lead_offer}.",
+        "case_study": "Reply 'case' and I will send a relevant implementation case study.",
+        "strategy_call": f"Book a strategy call to map your {platform} growth system.",
+        "telegram_dm": f"Message me on Telegram to receive the {context.lead_offer}.",
+    }
+    fallback = [
         f"DM 'engine' to get the {context.lead_offer}.",
         f"Comment 'system' and I will send you the {context.lead_offer}.",
         f"Reply with your niche and I will map a {platform} content flow for you.",
     ]
-    return options[index % len(options)]
+    if route in routes:
+        return routes[route]
+    return fallback[index % len(fallback)]
 
 
 def _build_assets(
@@ -299,16 +423,52 @@ def _build_assets(
             message = next(message_iterator)
             hook_template = next(hook_iterator)
             asset_id = f"{platform}-{asset_format}-{index + 1}"
+            hook = hook_template.format(message=message)
+            intent = _infer_intent(message)
+            cta_route = _route_cta(intent, platform)
+            cta = _build_cta(context, platform, index, cta_route)
+            predicted_profit_score = _predict_profit_score(
+                platform=platform,
+                asset_format=asset_format,
+                intent=intent,
+                message=message,
+                hook=hook,
+            )
             assets.append(
                 ContentAsset(
                     id=asset_id,
                     platform=platform,
                     format=asset_format,
-                    hook=hook_template.format(message=message),
+                    hook=hook,
                     body=_build_body(context, message, platform, asset_format, index),
-                    cta=_build_cta(context, platform, index),
+                    cta=cta,
                     source_message=message,
+                    intent=intent,
+                    cta_route=cta_route,
+                    predicted_profit_score=predicted_profit_score,
                 )
+            )
+    return assets
+
+
+def _enrich_assets_with_quick_wins(assets: list[ContentAsset], context: CreatorContext) -> list[ContentAsset]:
+    for index, asset in enumerate(assets):
+        message_basis = asset.source_message or asset.body or asset.hook
+        intent = asset.intent if asset.intent in INTENT_KEYWORDS else _infer_intent(message_basis)
+        cta_route = asset.cta_route if asset.cta_route else _route_cta(intent, asset.platform)
+        if not asset.cta.strip():
+            asset.cta = _build_cta(context, asset.platform, index, cta_route)
+        if asset.cta_route != cta_route:
+            asset.cta_route = cta_route
+        if asset.intent != intent:
+            asset.intent = intent
+        if asset.predicted_profit_score <= 0:
+            asset.predicted_profit_score = _predict_profit_score(
+                platform=asset.platform,
+                asset_format=asset.format,
+                intent=intent,
+                message=message_basis,
+                hook=asset.hook,
             )
     return assets
 
@@ -378,7 +538,9 @@ class HeuristicContentEngine:
         key_messages = _extract_key_messages(transcript)
         summary = _build_summary(transcript, key_messages)
         assets = _build_assets(context, key_messages, platform_blueprint)
+        assets = _enrich_assets_with_quick_wins(assets, context)
         calendar = _build_calendar(assets, days=days, platform_blueprint=platform_blueprint)
+        review_tasks = _build_review_tasks(calendar)
         lead_funnel = _build_lead_funnel(context)
         content_packages = _build_content_packages(assets, key_messages, context, profile)
         attribution_rules, attribution_events, attribution_summary = _build_lead_attribution(
@@ -395,6 +557,7 @@ class HeuristicContentEngine:
             content_packages=content_packages,
             lead_attribution_rules=attribution_rules,
             lead_attribution_events=attribution_events,
+            review_tasks=review_tasks,
             pipeline_profile={
                 "source": profile_source,
                 "meta": profile.get("meta", {}),
@@ -403,6 +566,10 @@ class HeuristicContentEngine:
                 "provider": self.provider_name,
                 "days": days,
                 "content_package_count": len(content_packages),
+                "quick_wins": {
+                    "top_scored_assets": _top_scored_assets(assets, limit=5),
+                    "review_task_count": len(review_tasks),
+                },
                 "lead_attribution_summary": attribution_summary,
             },
         )
@@ -504,6 +671,7 @@ class OpenAIContentEngine(HeuristicContentEngine):
 
         if not assets:
             assets = _build_assets(context, key_messages, platform_blueprint)
+        assets = _enrich_assets_with_quick_wins(assets, context)
 
         lead_funnel_raw = generated.get("lead_funnel") or []
         lead_funnel = [
@@ -518,6 +686,7 @@ class OpenAIContentEngine(HeuristicContentEngine):
             lead_funnel = _build_lead_funnel(context)
 
         calendar = _build_calendar(assets, days=days, platform_blueprint=platform_blueprint)
+        review_tasks = _build_review_tasks(calendar)
         content_packages = _build_content_packages(assets, key_messages, context, profile)
         attribution_rules, attribution_events, attribution_summary = _build_lead_attribution(
             assets,
@@ -532,6 +701,7 @@ class OpenAIContentEngine(HeuristicContentEngine):
             content_packages=content_packages,
             lead_attribution_rules=attribution_rules,
             lead_attribution_events=attribution_events,
+            review_tasks=review_tasks,
             pipeline_profile={
                 "source": profile_source,
                 "meta": profile.get("meta", {}),
@@ -542,6 +712,10 @@ class OpenAIContentEngine(HeuristicContentEngine):
                 "days": days,
                 "asset_count": len(assets),
                 "content_package_count": len(content_packages),
+                "quick_wins": {
+                    "top_scored_assets": _top_scored_assets(assets, limit=5),
+                    "review_task_count": len(review_tasks),
+                },
                 "lead_attribution_summary": attribution_summary,
                 "prompt_tokens_estimate": len(json.dumps(asdict(context))) + len(transcript),
             },
