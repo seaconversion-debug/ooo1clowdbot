@@ -12,6 +12,7 @@ authors = [{ name = "Cursor Cloud Agent" }]
 dependencies = [
   "fastapi",
   "httpx",
+  "pyyaml",
   "python-multipart",
   "uvicorn",
 ]

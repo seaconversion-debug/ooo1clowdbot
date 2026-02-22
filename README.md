@@ -21,6 +21,7 @@
 ## Структура
 
 - `ai_content_engine/` - пакет з логікою генерації, CLI та експортом.
+- `pipeline_profile.yaml` - візуальна/логічна схема MVP у конфігурації (доріжки, пакети, атрибуція).
 - `examples/long_form_transcript.txt` - приклад вхідного long-form контенту.
 - `workflows/n8n_smm_2026_template.json` - шаблон n8n workflow для автоматизації.
 - `workflows/n8n_social_webhooks_template.json` - шаблон n8n webhook-ів для Instagram/TikTok/LinkedIn/X.
@@ -31,6 +32,7 @@
 ```bash
 python3 -m ai_content_engine.cli \
   --input examples/long_form_transcript.txt \
+  --pipeline-profile pipeline_profile.yaml \
   --brand "My Agency" \
   --audience "SMB founders" \
   --tone "direct and strategic" \
@@ -42,8 +44,20 @@ python3 -m ai_content_engine.cli \
 
 - `content_plan.json`
 - `assets.md`
+- `content_packages.md`
 - `calendar.csv`
 - `lead_funnel.md`
+- `lead_attribution.csv`
+
+## Профіль пайплайну (вузли/доріжки/правила)
+
+Файл `pipeline_profile.yaml` керує:
+
+- distribution blueprint (платформа, формат, кількість варіантів, objective)
+- контент-пакетами (`shorts`, `posts`, `carousels`, `email`)
+- lead attribution правилами (`utm_campaign`, `crm_stage`, `email_stage`)
+
+Через це можна швидко адаптувати MVP під іншу схему без переписування коду.
 
 ## Веб-інтерфейс (FastAPI)
 

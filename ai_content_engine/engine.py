@@ -11,11 +11,15 @@ from typing import Any
 
 from .models import (
     CalendarItem,
+    ContentPackage,
     ContentAsset,
     ContentEngineResult,
     CreatorContext,
+    LeadAttributionEvent,
+    LeadAttributionRule,
     LeadFunnelStep,
 )
+from .pipeline_profile import load_pipeline_profile
 
 PLATFORM_BLUEPRINT: list[tuple[str, str, int, str]] = [
     ("instagram", "reel", 4, "reach"),
@@ -47,6 +51,155 @@ SCORE_KEYWORDS = {
     "scale",
     "platform",
 }
+
+
+def _profile_platform_blueprint(profile: dict[str, Any]) -> list[tuple[str, str, int, str]]:
+    distribution = profile.get("distribution") or {}
+    blueprint_raw = distribution.get("platform_blueprint") or []
+    parsed: list[tuple[str, str, int, str]] = []
+    for item in blueprint_raw:
+        if not isinstance(item, dict):
+            continue
+        platform = str(item.get("platform", "")).strip().lower()
+        asset_format = str(item.get("format", "")).strip().lower()
+        if not platform or not asset_format:
+            continue
+        variants = int(item.get("variants", 1))
+        objective = str(item.get("objective", "awareness"))
+        parsed.append((platform, asset_format, max(1, variants), objective))
+    return parsed or PLATFORM_BLUEPRINT
+
+
+def _build_content_packages(
+    assets: list[ContentAsset],
+    key_messages: list[str],
+    context: CreatorContext,
+    profile: dict[str, Any],
+) -> list[ContentPackage]:
+    config = profile.get("content_packages") or {}
+    packages: list[ContentPackage] = []
+    for name, package_rule in config.items():
+        if not isinstance(package_rule, dict):
+            continue
+
+        objective = str(package_rule.get("objective", "distribution"))
+        lane = str(package_rule.get("lane", "distribution"))
+        notes = str(package_rule.get("notes", ""))
+
+        if name == "email":
+            steps = max(1, int(package_rule.get("sequence_steps", 3)))
+            sequence = []
+            for index in range(steps):
+                message = key_messages[index % len(key_messages)] if key_messages else "Core strategy update"
+                sequence.append(
+                    {
+                        "step": index + 1,
+                        "subject": f"[{context.brand}] Step {index + 1}: {message[:70]}",
+                        "body": (
+                            f"Audience: {context.audience}\n\n"
+                            f"Message: {message}\n\n"
+                            f"CTA: {context.lead_offer}"
+                        ),
+                        "delay_hours": 24 * index,
+                    }
+                )
+            packages.append(
+                ContentPackage(
+                    name=name,
+                    objective=objective,
+                    lane=lane,
+                    asset_ids=[f"email-step-{index + 1}" for index in range(steps)],
+                    notes=notes,
+                    details={"sequence": sequence},
+                )
+            )
+            continue
+
+        allowed_formats = {str(value).lower() for value in package_rule.get("match_formats", [])}
+        allowed_platforms = {str(value).lower() for value in package_rule.get("match_platforms", [])}
+        matched = [
+            asset
+            for asset in assets
+            if (not allowed_formats or asset.format.lower() in allowed_formats)
+            and (not allowed_platforms or asset.platform.lower() in allowed_platforms)
+        ]
+        packages.append(
+            ContentPackage(
+                name=name,
+                objective=objective,
+                lane=lane,
+                asset_ids=[asset.id for asset in matched],
+                notes=notes,
+                details={
+                    "asset_count": len(matched),
+                    "platforms": sorted({asset.platform for asset in matched}),
+                    "formats": sorted({asset.format for asset in matched}),
+                },
+            )
+        )
+    return packages
+
+
+def _build_lead_attribution(
+    assets: list[ContentAsset],
+    profile: dict[str, Any],
+) -> tuple[list[LeadAttributionRule], list[LeadAttributionEvent], dict[str, Any]]:
+    settings = profile.get("lead_attribution") or {}
+    defaults = settings.get("defaults") or {}
+    source_rules = settings.get("sources") or {}
+
+    rules: list[LeadAttributionRule] = []
+    for source, rule in source_rules.items():
+        if not isinstance(rule, dict):
+            continue
+        rules.append(
+            LeadAttributionRule(
+                source=str(source),
+                utm_campaign=str(rule.get("utm_campaign", defaults.get("utm_campaign", "smm2026_general"))),
+                crm_stage=str(rule.get("crm_stage", defaults.get("crm_stage", "new_lead"))),
+                email_stage=str(rule.get("email_stage", defaults.get("email_stage", "welcome_0"))),
+            )
+        )
+
+    events: list[LeadAttributionEvent] = []
+    crm_counts: dict[str, int] = {}
+    email_counts: dict[str, int] = {}
+    for asset in assets:
+        rule = source_rules.get(asset.platform, {})
+        if not isinstance(rule, dict):
+            rule = {}
+        utm_source = str(rule.get("utm_source", asset.platform))
+        utm_medium = str(rule.get("utm_medium", defaults.get("utm_medium", "social")))
+        utm_campaign = str(rule.get("utm_campaign", defaults.get("utm_campaign", "smm2026_general")))
+        crm_stage = str(rule.get("crm_stage", defaults.get("crm_stage", "new_lead")))
+        email_stage = str(rule.get("email_stage", defaults.get("email_stage", "welcome_0")))
+        events.append(
+            LeadAttributionEvent(
+                asset_id=asset.id,
+                source=asset.platform,
+                utm_source=utm_source,
+                utm_medium=utm_medium,
+                utm_campaign=utm_campaign,
+                crm_stage=crm_stage,
+                email_stage=email_stage,
+            )
+        )
+        crm_counts[crm_stage] = crm_counts.get(crm_stage, 0) + 1
+        email_counts[email_stage] = email_counts.get(email_stage, 0) + 1
+
+    summary = {
+        "crm_stage_counts": crm_counts,
+        "email_stage_counts": email_counts,
+        "tracking_fields": [
+            "utm_source",
+            "utm_medium",
+            "utm_campaign",
+            "asset_id",
+            "crm_stage",
+            "email_stage",
+        ],
+    }
+    return rules, events, summary
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -132,12 +285,16 @@ def _build_cta(context: CreatorContext, platform: str, index: int) -> str:
     return options[index % len(options)]
 
 
-def _build_assets(context: CreatorContext, key_messages: list[str]) -> list[ContentAsset]:
+def _build_assets(
+    context: CreatorContext,
+    key_messages: list[str],
+    platform_blueprint: list[tuple[str, str, int, str]],
+) -> list[ContentAsset]:
     assets: list[ContentAsset] = []
     message_iterator = cycle(key_messages)
     hook_iterator = cycle(HOOK_TEMPLATES)
 
-    for platform, asset_format, count, _objective in PLATFORM_BLUEPRINT:
+    for platform, asset_format, count, _objective in platform_blueprint:
         for index in range(count):
             message = next(message_iterator)
             hook_template = next(hook_iterator)
@@ -156,12 +313,16 @@ def _build_assets(context: CreatorContext, key_messages: list[str]) -> list[Cont
     return assets
 
 
-def _build_calendar(assets: list[ContentAsset], days: int) -> list[CalendarItem]:
+def _build_calendar(
+    assets: list[ContentAsset],
+    days: int,
+    platform_blueprint: list[tuple[str, str, int, str]],
+) -> list[CalendarItem]:
     if days < 1:
         raise ValueError("days must be at least 1")
 
     start_date = dt.date.today()
-    objective_by_platform = {platform: objective for platform, _, _, objective in PLATFORM_BLUEPRINT}
+    objective_by_platform = {platform: objective for platform, _, _, objective in platform_blueprint}
     calendar: list[CalendarItem] = []
 
     for index, asset in enumerate(assets):
@@ -210,19 +371,40 @@ class HeuristicContentEngine:
         transcript: str,
         context: CreatorContext,
         days: int = 14,
+        pipeline_profile_path: str | None = None,
     ) -> ContentEngineResult:
+        profile, profile_source = load_pipeline_profile(pipeline_profile_path)
+        platform_blueprint = _profile_platform_blueprint(profile)
         key_messages = _extract_key_messages(transcript)
         summary = _build_summary(transcript, key_messages)
-        assets = _build_assets(context, key_messages)
-        calendar = _build_calendar(assets, days=days)
+        assets = _build_assets(context, key_messages, platform_blueprint)
+        calendar = _build_calendar(assets, days=days, platform_blueprint=platform_blueprint)
         lead_funnel = _build_lead_funnel(context)
+        content_packages = _build_content_packages(assets, key_messages, context, profile)
+        attribution_rules, attribution_events, attribution_summary = _build_lead_attribution(
+            assets,
+            profile,
+        )
+
         return ContentEngineResult(
             summary=summary,
             key_messages=key_messages,
             assets=assets,
             calendar=calendar,
             lead_funnel=lead_funnel,
-            metadata={"provider": self.provider_name, "days": days},
+            content_packages=content_packages,
+            lead_attribution_rules=attribution_rules,
+            lead_attribution_events=attribution_events,
+            pipeline_profile={
+                "source": profile_source,
+                "meta": profile.get("meta", {}),
+            },
+            metadata={
+                "provider": self.provider_name,
+                "days": days,
+                "content_package_count": len(content_packages),
+                "lead_attribution_summary": attribution_summary,
+            },
         )
 
 
@@ -295,7 +477,10 @@ class OpenAIContentEngine(HeuristicContentEngine):
         transcript: str,
         context: CreatorContext,
         days: int = 14,
+        pipeline_profile_path: str | None = None,
     ) -> ContentEngineResult:
+        profile, profile_source = load_pipeline_profile(pipeline_profile_path)
+        platform_blueprint = _profile_platform_blueprint(profile)
         generated = self._request_generation(transcript, context)
 
         key_messages = generated.get("key_messages") or _extract_key_messages(transcript)
@@ -318,7 +503,7 @@ class OpenAIContentEngine(HeuristicContentEngine):
             )
 
         if not assets:
-            assets = _build_assets(context, key_messages)
+            assets = _build_assets(context, key_messages, platform_blueprint)
 
         lead_funnel_raw = generated.get("lead_funnel") or []
         lead_funnel = [
@@ -332,18 +517,32 @@ class OpenAIContentEngine(HeuristicContentEngine):
         if not lead_funnel:
             lead_funnel = _build_lead_funnel(context)
 
-        calendar = _build_calendar(assets, days=days)
+        calendar = _build_calendar(assets, days=days, platform_blueprint=platform_blueprint)
+        content_packages = _build_content_packages(assets, key_messages, context, profile)
+        attribution_rules, attribution_events, attribution_summary = _build_lead_attribution(
+            assets,
+            profile,
+        )
         return ContentEngineResult(
             summary=summary,
             key_messages=key_messages,
             assets=assets,
             calendar=calendar,
             lead_funnel=lead_funnel,
+            content_packages=content_packages,
+            lead_attribution_rules=attribution_rules,
+            lead_attribution_events=attribution_events,
+            pipeline_profile={
+                "source": profile_source,
+                "meta": profile.get("meta", {}),
+            },
             metadata={
                 "provider": self.provider_name,
                 "model": self.model,
                 "days": days,
                 "asset_count": len(assets),
+                "content_package_count": len(content_packages),
+                "lead_attribution_summary": attribution_summary,
                 "prompt_tokens_estimate": len(json.dumps(asdict(context))) + len(transcript),
             },
         )

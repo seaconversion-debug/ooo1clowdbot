@@ -93,6 +93,14 @@ HOME_HTML = """
         </div>
       </div>
 
+      <div class="grid">
+        <div>
+          <label>Pipeline profile path</label>
+          <input type="text" name="pipeline_profile" value="pipeline_profile.yaml" />
+        </div>
+        <div></div>
+      </div>
+
       <fieldset>
         <legend>Auto publish (direct)</legend>
         <label><input type="checkbox" name="publish_buffer" /> Buffer</label>
@@ -184,6 +192,7 @@ class GeneratePayload(BaseModel):
     tone: str = "direct and strategic"
     lead_offer: str = "AI Content Engine checklist"
     output_dir: str = "output/web"
+    pipeline_profile: str = "pipeline_profile.yaml"
     publish_buffer: bool = False
     publish_telegram: bool = False
     publish_live: bool = False
@@ -208,7 +217,12 @@ def _run_generation(payload: GeneratePayload) -> dict:
         lead_offer=payload.lead_offer,
     )
     engine = build_engine(payload.provider, payload.model)
-    result = engine.generate(transcript=payload.transcript, context=context, days=payload.days)
+    result = engine.generate(
+        transcript=payload.transcript,
+        context=context,
+        days=payload.days,
+        pipeline_profile_path=payload.pipeline_profile,
+    )
 
     run_id = dt.datetime.now(dt.UTC).strftime("%Y%m%d-%H%M%S")
     output_dir = Path(payload.output_dir) / run_id
@@ -273,7 +287,10 @@ def _run_generation(payload: GeneratePayload) -> dict:
         "summary": result.summary,
         "key_messages": result.key_messages,
         "assets_count": len(result.assets),
+        "content_package_count": len(result.content_packages),
+        "lead_attribution_events_count": len(result.lead_attribution_events),
         "calendar_items": len(result.calendar),
+        "pipeline_profile_source": result.pipeline_profile.get("source", "unknown"),
         "output_paths": {name: str(path) for name, path in paths.items()},
         "publish_report": publish_data,
         "queue_report": queue_report,
@@ -329,7 +346,8 @@ def _render_result_html(report: dict) -> str:
   <body style="font-family: Arial, sans-serif; margin: 24px; max-width: 980px;">
     <h1>Generation completed</h1>
     <p><b>Summary:</b> {html.escape(report["summary"])}</p>
-    <p><b>Assets:</b> {report["assets_count"]} | <b>Calendar items:</b> {report["calendar_items"]}</p>
+    <p><b>Assets:</b> {report["assets_count"]} | <b>Packages:</b> {report.get("content_package_count", 0)} | <b>Attribution events:</b> {report.get("lead_attribution_events_count", 0)} | <b>Calendar items:</b> {report["calendar_items"]}</p>
+    <p><b>Pipeline profile:</b> <code>{html.escape(str(report.get("pipeline_profile_source", "unknown")))}</code></p>
     <h2>Key messages</h2>
     <ul>{key_messages_html}</ul>
     <h2>Output files</h2>
@@ -371,6 +389,7 @@ def generate_form(
     tone: str = Form("direct and strategic"),
     lead_offer: str = Form("AI Content Engine checklist"),
     output_dir: str = Form("output/web"),
+    pipeline_profile: str = Form("pipeline_profile.yaml"),
     publish_buffer: str | None = Form(default=None),
     publish_telegram: str | None = Form(default=None),
     publish_live: str | None = Form(default=None),
@@ -397,6 +416,7 @@ def generate_form(
         tone=tone,
         lead_offer=lead_offer,
         output_dir=output_dir,
+        pipeline_profile=pipeline_profile,
         publish_buffer=publish_buffer is not None,
         publish_telegram=publish_telegram is not None,
         publish_live=publish_live is not None,

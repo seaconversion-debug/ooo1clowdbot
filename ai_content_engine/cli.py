@@ -18,6 +18,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--input", required=True, help="Path to long-form transcript (.txt/.md).")
     parser.add_argument("--output-dir", default="output", help="Where generated files will be saved.")
+    parser.add_argument(
+        "--pipeline-profile",
+        default="pipeline_profile.yaml",
+        help="Path to pipeline profile YAML (nodes, packages, attribution).",
+    )
     parser.add_argument("--provider", choices=("heuristic", "openai"), default="heuristic")
     parser.add_argument("--model", default="gpt-4o-mini", help="Model name for OpenAI provider.")
     parser.add_argument("--days", type=int, default=14, help="Publishing window in days.")
@@ -88,10 +93,16 @@ def main() -> None:
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
 
-    result = engine.generate(transcript=transcript, context=context, days=args.days)
+    result = engine.generate(
+        transcript=transcript,
+        context=context,
+        days=args.days,
+        pipeline_profile_path=args.pipeline_profile,
+    )
     paths = write_outputs(result=result, output_dir=Path(args.output_dir))
 
     print(f"Provider: {args.provider}")
+    print(f"Pipeline profile source: {result.pipeline_profile.get('source', 'unknown')}")
     print(f"Summary: {result.summary}")
     for name, path in paths.items():
         print(f"{name}: {path}")

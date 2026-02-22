@@ -1,0 +1,89 @@
+meta:
+  name: "SMM 2026 MVP Pipeline"
+  version: "1.0"
+  description: "Long-form -> content packages -> distribution -> lead attribution."
+
+distribution:
+  platform_blueprint:
+    - platform: instagram
+      format: reel
+      variants: 4
+      objective: reach
+    - platform: instagram
+      format: carousel
+      variants: 2
+      objective: authority
+    - platform: tiktok
+      format: short_video
+      variants: 4
+      objective: reach
+    - platform: linkedin
+      format: thought_post
+      variants: 3
+      objective: trust
+    - platform: x
+      format: thread
+      variants: 2
+      objective: distribution
+    - platform: telegram
+      format: broadcast
+      variants: 2
+      objective: conversion
+
+content_packages:
+  shorts:
+    objective: top_of_funnel_reach
+    lane: distribution
+    match_formats: [reel, short_video]
+    match_platforms: [instagram, tiktok]
+    notes: "Short-form track for algorithmic reach."
+
+  posts:
+    objective: authority_and_education
+    lane: distribution
+    match_formats: [thought_post, thread, broadcast]
+    match_platforms: [linkedin, x, telegram]
+    notes: "Longer text track for authority and trust."
+
+  carousels:
+    objective: framework_breakdown
+    lane: distribution
+    match_formats: [carousel]
+    match_platforms: [instagram]
+    notes: "Visual explainers and saved content."
+
+  email:
+    objective: lead_nurture
+    lane: nurture
+    sequence_steps: 3
+    notes: "Email nurture path after lead capture."
+
+lead_attribution:
+  defaults:
+    utm_source: organic
+    utm_medium: social
+    utm_campaign: smm2026_general
+    crm_stage: new_lead
+    email_stage: welcome_0
+
+  sources:
+    instagram:
+      utm_campaign: smm2026_ig
+      crm_stage: social_new
+      email_stage: ig_welcome
+    tiktok:
+      utm_campaign: smm2026_tt
+      crm_stage: social_new
+      email_stage: tt_welcome
+    linkedin:
+      utm_campaign: smm2026_li
+      crm_stage: mql
+      email_stage: li_nurture
+    x:
+      utm_campaign: smm2026_x
+      crm_stage: mql
+      email_stage: x_nurture
+    telegram:
+      utm_campaign: smm2026_tg
+      crm_stage: sql
+      email_stage: tg_offer
