@@ -1,6 +1,8 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -11,7 +13,21 @@ from ai_content_engine.webapp import app
 
 class AdminPanelTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.auth_token = "test-admin-token"
+        self.env_patcher = patch.dict(
+            os.environ,
+            {
+                "ADMIN_AUTH_MODE": "token",
+                "ADMIN_AUTH_TOKEN": self.auth_token,
+            },
+            clear=False,
+        )
+        self.env_patcher.start()
         self.client = TestClient(app)
+        self.headers = {"X-Admin-Token": self.auth_token}
+
+    def tearDown(self) -> None:
+        self.env_patcher.stop()
 
     def _seed_queue(self, db_path: Path) -> None:
         queue = PublishQueue(db_path)
@@ -27,7 +43,7 @@ class AdminPanelTests(unittest.TestCase):
         queue.enqueue_assets(assets=[asset], target_platforms=["instagram"], max_attempts=2)
 
     def test_admin_page_renders(self) -> None:
-        response = self.client.get("/admin")
+        response = self.client.get("/admin", headers=self.headers)
         self.assertEqual(response.status_code, 200)
         self.assertIn("Admin Panel", response.text)
 
@@ -35,7 +51,11 @@ class AdminPanelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = Path(temp_dir) / "queue.db"
             self._seed_queue(db_path)
-            response = self.client.get("/admin/api/state", params={"queue_db": str(db_path)})
+            response = self.client.get(
+                "/admin/api/state",
+                params={"queue_db": str(db_path)},
+                headers=self.headers,
+            )
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertIn("stats", body)
@@ -59,11 +79,19 @@ class AdminPanelTests(unittest.TestCase):
                 "retry_base_seconds": 0,
                 "retry_max_seconds": 0,
             }
-            response = self.client.post("/admin/api/process-queue", json=payload)
+            response = self.client.post(
+                "/admin/api/process-queue",
+                json=payload,
+                headers=self.headers,
+            )
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertIn("summary", body)
         self.assertEqual(body["summary"]["claimed"], 1)
+
+    def test_admin_requires_auth(self) -> None:
+        response = self.client.get("/admin")
+        self.assertEqual(response.status_code, 401)
 
 
 if __name__ == "__main__":

@@ -87,6 +87,38 @@ python3 -m ai_content_engine.webapp --host 0.0.0.0 --port 8000
 - Кнопка `Process queue once` з live/dry-run параметрами
 - Кнопка `Requeue` для кожного dead-letter job
 
+### Захист адмін-панелі (token/basic auth)
+
+За замовчуванням увімкнений `token` режим.  
+Налаштуй у `.env`:
+
+```bash
+ADMIN_AUTH_MODE=token
+ADMIN_AUTH_TOKEN=super-secret-token
+```
+
+Для API-запитів передавай:
+
+```bash
+X-Admin-Token: super-secret-token
+```
+
+Для браузера (token режим) відкривай:
+
+```bash
+http://localhost:8000/admin?admin_token=super-secret-token
+```
+
+Альтернатива — basic auth:
+
+```bash
+ADMIN_AUTH_MODE=basic
+ADMIN_BASIC_USERNAME=admin
+ADMIN_BASIC_PASSWORD=strong-password
+```
+
+Або `either` (приймає token або basic).
+
 JSON API для адмінки:
 
 - `GET /admin/api/state`

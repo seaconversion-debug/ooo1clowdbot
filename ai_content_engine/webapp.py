@@ -3,15 +3,15 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import html
-import json
 from pathlib import Path
 from typing import Any, Literal
 
 import uvicorn
-from fastapi import FastAPI, Form, Query
+from fastapi import Depends, FastAPI, Form, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from .admin_auth import require_admin_auth
 from .io import write_outputs
 from .models import CreatorContext
 from .providers import build_engine
@@ -297,6 +297,7 @@ def _render_admin_html(
     rate_limit_per_second: float,
     retry_base_seconds: int,
     retry_max_seconds: int,
+    admin_token: str = "",
     message: str = "",
 ) -> str:
     stats = state.get("stats", {})
@@ -315,6 +316,11 @@ def _render_admin_html(
             "</tr>"
         )
     jobs_table = "".join(jobs_rows) or "<tr><td colspan='8'>No jobs</td></tr>"
+    dead_token_hidden = (
+        f"<input type='hidden' name='admin_token' value='{html.escape(admin_token)}' />"
+        if admin_token
+        else ""
+    )
 
     dead_rows = []
     for item in state.get("dead_letters", []):
@@ -339,6 +345,7 @@ def _render_admin_html(
             f"<input type='hidden' name='retry_base_seconds' value='{retry_base_seconds}' />"
             f"<input type='hidden' name='retry_max_seconds' value='{retry_max_seconds}' />"
             f"<input type='hidden' name='live' value='{'on' if live else ''}' />"
+            f"{dead_token_hidden}"
             "<button type='submit'>Requeue</button>"
             "</form>"
             "</td>"
@@ -352,6 +359,13 @@ def _render_admin_html(
         if message
         else ""
     )
+
+    admin_token_hidden = (
+        f"<input type='hidden' name='admin_token' value='{html.escape(admin_token)}' />"
+        if admin_token
+        else ""
+    )
+    refresh_href = f"/admin?admin_token={html.escape(admin_token)}" if admin_token else "/admin"
 
     return f"""
 <!doctype html>
@@ -377,6 +391,7 @@ def _render_admin_html(
     <p>Queue DB: <code>{html.escape(state['queue_db'])}</code></p>
     {message_html}
     <form method="post" action="/admin/process-queue">
+      {admin_token_hidden}
       <div class="grid">
         <div><label>Queue DB</label><input type="text" name="queue_db" value="{html.escape(state['queue_db'])}" /></div>
         <div><label>Queue log</label><input type="text" name="queue_log" value="{html.escape(queue_log)}" /></div>
@@ -396,7 +411,7 @@ def _render_admin_html(
         <div><label>Retry max sec</label><input type="number" min="0" name="retry_max_seconds" value="{retry_max_seconds}" /></div>
         <div style="display:flex;align-items:flex-end;"><label><input type="checkbox" name="live" {"checked" if live else ""} /> live mode</label></div>
       </div>
-      <p><button type="submit">Process queue once</button> <a href="/admin">Refresh</a></p>
+      <p><button type="submit">Process queue once</button> <a href="{refresh_href}">Refresh</a></p>
     </form>
 
     <div class="cards">
@@ -700,6 +715,7 @@ def admin_panel(
     rate_limit_per_second: float = Query(default=0.0, ge=0),
     retry_base_seconds: int = Query(default=5, ge=0),
     retry_max_seconds: int = Query(default=300, ge=0),
+    auth: dict[str, Any] = Depends(require_admin_auth),
 ) -> HTMLResponse:
     state = _admin_state(queue_db=queue_db)
     return HTMLResponse(
@@ -714,6 +730,7 @@ def admin_panel(
             rate_limit_per_second=rate_limit_per_second,
             retry_base_seconds=retry_base_seconds,
             retry_max_seconds=retry_max_seconds,
+            admin_token=str(auth.get("token", "")),
         )
     )
 
@@ -730,6 +747,7 @@ def admin_process_queue(
     rate_limit_per_second: float = Form(0),
     retry_base_seconds: int = Form(5),
     retry_max_seconds: int = Form(300),
+    auth: dict[str, Any] = Depends(require_admin_auth),
 ) -> HTMLResponse:
     provider_value = provider if provider in ("auto", "n8n", "make", "generic") else "auto"
     payload = AdminProcessPayload(
@@ -766,6 +784,7 @@ def admin_process_queue(
             rate_limit_per_second=payload.rate_limit_per_second,
             retry_base_seconds=payload.retry_base_seconds,
             retry_max_seconds=payload.retry_max_seconds,
+            admin_token=str(auth.get("token", "")),
             message=message,
         )
     )
@@ -784,6 +803,7 @@ def admin_requeue_dead_letter(
     rate_limit_per_second: float = Form(0),
     retry_base_seconds: int = Form(5),
     retry_max_seconds: int = Form(300),
+    auth: dict[str, Any] = Depends(require_admin_auth),
 ) -> HTMLResponse:
     queue = PublishQueue(Path(queue_db))
     ok, message = queue.requeue_dead_letter(dead_letter_id)
@@ -802,6 +822,7 @@ def admin_requeue_dead_letter(
             rate_limit_per_second=max(0.0, float(rate_limit_per_second)),
             retry_base_seconds=max(0, int(retry_base_seconds)),
             retry_max_seconds=max(0, int(retry_max_seconds)),
+            admin_token=str(auth.get("token", "")),
             message=full_message,
         )
     )
@@ -813,13 +834,17 @@ def admin_api_state(
     jobs_limit: int = Query(default=50, ge=1),
     dead_limit: int = Query(default=50, ge=1),
     status: str = Query(default=""),
+    _auth: dict[str, Any] = Depends(require_admin_auth),
 ) -> JSONResponse:
     state = _admin_state(queue_db=queue_db, jobs_limit=jobs_limit, dead_limit=dead_limit, status_filter=status)
     return JSONResponse(state)
 
 
 @app.post("/admin/api/process-queue")
-def admin_api_process_queue(payload: AdminProcessPayload) -> JSONResponse:
+def admin_api_process_queue(
+    payload: AdminProcessPayload,
+    _auth: dict[str, Any] = Depends(require_admin_auth),
+) -> JSONResponse:
     try:
         result = _process_queue_admin(payload)
         return JSONResponse(result)
@@ -828,7 +853,11 @@ def admin_api_process_queue(payload: AdminProcessPayload) -> JSONResponse:
 
 
 @app.post("/admin/api/requeue-dead-letter/{dead_letter_id}")
-def admin_api_requeue_dead_letter(dead_letter_id: int, payload: AdminRequeuePayload) -> JSONResponse:
+def admin_api_requeue_dead_letter(
+    dead_letter_id: int,
+    payload: AdminRequeuePayload,
+    _auth: dict[str, Any] = Depends(require_admin_auth),
+) -> JSONResponse:
     queue = PublishQueue(Path(payload.queue_db))
     ok, message = queue.requeue_dead_letter(dead_letter_id)
     return JSONResponse(
