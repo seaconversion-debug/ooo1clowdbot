@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import sqlite3
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from .models import ContentAsset
+from .social_orchestration import normalize_platform
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def _iso(value: dt.datetime) -> str:
+    return value.isoformat(timespec="seconds")
+
+
+@dataclass(slots=True)
+class QueueJob:
+    id: int
+    platform: str
+    payload: dict[str, Any]
+    status: str
+    attempts: int
+    max_attempts: int
+    next_attempt_at: str
+    created_at: str
+    updated_at: str
+    last_error: str | None
+    external_id: str | None
+
+
+class PublishQueue:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        schema = """
+        CREATE TABLE IF NOT EXISTS publish_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            platform TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('queued', 'processing', 'retry', 'success', 'failed')),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 5,
+            next_attempt_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            last_error TEXT,
+            external_id TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_publish_jobs_status_next_attempt
+        ON publish_jobs(status, next_attempt_at);
+        """
+        with self._connect() as conn:
+            conn.executescript(schema)
+
+    @staticmethod
+    def _serialize_asset_payload(asset: ContentAsset, target_platform: str) -> dict[str, Any]:
+        return {
+            "target_platform": target_platform,
+            "asset": asdict(asset),
+            "text": f"{asset.hook}\n\n{asset.body}\n\n{asset.cta}",
+            "source_platform": asset.platform,
+            "asset_id": asset.id,
+        }
+
+    def enqueue_job(
+        self,
+        *,
+        platform: str,
+        payload: dict[str, Any],
+        max_attempts: int = 5,
+    ) -> int:
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+
+        normalized_platform = normalize_platform(platform)
+        now = _iso(_utc_now())
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO publish_jobs (
+                    platform, payload_json, status, attempts, max_attempts,
+                    next_attempt_at, created_at, updated_at
+                ) VALUES (?, ?, 'queued', 0, ?, ?, ?, ?)
+                """,
+                (normalized_platform, payload_json, max_attempts, now, now, now),
+            )
+            return int(cursor.lastrowid)
+
+    def enqueue_assets(
+        self,
+        *,
+        assets: list[ContentAsset],
+        target_platforms: list[str],
+        max_attempts: int = 5,
+    ) -> int:
+        normalized_targets = {normalize_platform(platform) for platform in target_platforms}
+        if not normalized_targets:
+            return 0
+
+        created = 0
+        for asset in assets:
+            if asset.platform not in normalized_targets:
+                continue
+            payload = self._serialize_asset_payload(asset, target_platform=asset.platform)
+            self.enqueue_job(platform=asset.platform, payload=payload, max_attempts=max_attempts)
+            created += 1
+        return created
+
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> QueueJob:
+        return QueueJob(
+            id=int(row["id"]),
+            platform=str(row["platform"]),
+            payload=json.loads(row["payload_json"]),
+            status=str(row["status"]),
+            attempts=int(row["attempts"]),
+            max_attempts=int(row["max_attempts"]),
+            next_attempt_at=str(row["next_attempt_at"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            last_error=row["last_error"],
+            external_id=row["external_id"],
+        )
+
+    def claim_due_jobs(self, limit: int = 20) -> list[QueueJob]:
+        if limit < 1:
+            return []
+        now = _iso(_utc_now())
+        claimed: list[QueueJob] = []
+
+        with self._connect() as conn:
+            due_rows = conn.execute(
+                """
+                SELECT * FROM publish_jobs
+                WHERE status IN ('queued', 'retry') AND next_attempt_at <= ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (now, limit),
+            ).fetchall()
+
+            for row in due_rows:
+                cursor = conn.execute(
+                    """
+                    UPDATE publish_jobs
+                    SET status='processing', attempts=attempts + 1, updated_at=?
+                    WHERE id=? AND status IN ('queued', 'retry')
+                    """,
+                    (now, row["id"]),
+                )
+                if cursor.rowcount != 1:
+                    continue
+                refreshed = conn.execute(
+                    "SELECT * FROM publish_jobs WHERE id=?",
+                    (row["id"],),
+                ).fetchone()
+                if refreshed is not None:
+                    claimed.append(self._row_to_job(refreshed))
+        return claimed
+
+    def mark_success(self, job_id: int, external_id: str | None = None) -> None:
+        now = _iso(_utc_now())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE publish_jobs
+                SET status='success', updated_at=?, external_id=?, last_error=NULL
+                WHERE id=?
+                """,
+                (now, external_id, job_id),
+            )
+
+    def mark_retry_or_failed(self, job: QueueJob, error: str, retry_delay_seconds: int) -> str:
+        now = _utc_now()
+        status = "retry"
+        next_attempt_at = now + dt.timedelta(seconds=max(0, retry_delay_seconds))
+        if job.attempts >= job.max_attempts:
+            status = "failed"
+            next_attempt_at = now
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE publish_jobs
+                SET status=?, updated_at=?, next_attempt_at=?, last_error=?
+                WHERE id=?
+                """,
+                (
+                    status,
+                    _iso(now),
+                    _iso(next_attempt_at),
+                    error[:1500],
+                    job.id,
+                ),
+            )
+        return status
+
+    def stats(self) -> dict[str, int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM publish_jobs GROUP BY status"
+            ).fetchall()
+        stats = {status: 0 for status in ("queued", "processing", "retry", "success", "failed")}
+        for row in rows:
+            stats[str(row["status"])] = int(row["cnt"])
+        stats["total"] = sum(stats.values())
+        return stats
+
+
+def compute_retry_delay_seconds(
+    *,
+    attempt_number: int,
+    base_seconds: int = 5,
+    max_seconds: int = 300,
+) -> int:
+    if base_seconds <= 0:
+        return 0
+    delay = base_seconds * (2 ** max(0, attempt_number - 1))
+    if max_seconds >= 0:
+        delay = min(delay, max_seconds)
+    return int(delay)
+
+
+def configure_queue_logger(log_path: Path) -> logging.Logger:
+    logger = logging.getLogger("ai_content_engine.queue")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    absolute_log_path = str(log_path.resolve())
+    has_handler = False
+    for handler in logger.handlers:
+        if isinstance(handler, logging.FileHandler) and handler.baseFilename == absolute_log_path:
+            has_handler = True
+            break
+    if not has_handler:
+        file_handler = logging.FileHandler(absolute_log_path, encoding="utf-8")
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
+        )
+        logger.addHandler(file_handler)
+    return logger
+
+
+def process_queue_once(
+    *,
+    queue: PublishQueue,
+    connectors: dict[str, Any],
+    dry_run: bool = True,
+    limit: int = 20,
+    retry_base_seconds: int = 5,
+    retry_max_seconds: int = 300,
+    logger: logging.Logger | None = None,
+) -> dict[str, int]:
+    log = logger or logging.getLogger("ai_content_engine.queue")
+    jobs = queue.claim_due_jobs(limit=limit)
+
+    summary = {"claimed": len(jobs), "success": 0, "retry": 0, "failed": 0}
+    for job in jobs:
+        connector = connectors.get(job.platform)
+        if connector is None:
+            status = queue.mark_retry_or_failed(
+                job,
+                error=f"No connector configured for platform '{job.platform}'",
+                retry_delay_seconds=compute_retry_delay_seconds(
+                    attempt_number=job.attempts,
+                    base_seconds=retry_base_seconds,
+                    max_seconds=retry_max_seconds,
+                ),
+            )
+            summary[status] += 1
+            log.error("job=%s platform=%s status=%s reason=no_connector", job.id, job.platform, status)
+            continue
+
+        try:
+            response = connector.publish(job.payload, dry_run=dry_run)
+            external_id = response.get("external_id")
+            queue.mark_success(job.id, external_id=external_id)
+            summary["success"] += 1
+            log.info(
+                "job=%s platform=%s status=success external_id=%s",
+                job.id,
+                job.platform,
+                external_id or "",
+            )
+        except Exception as exc:  # noqa: BLE001
+            retry_delay = compute_retry_delay_seconds(
+                attempt_number=job.attempts,
+                base_seconds=retry_base_seconds,
+                max_seconds=retry_max_seconds,
+            )
+            status = queue.mark_retry_or_failed(job, error=str(exc), retry_delay_seconds=retry_delay)
+            summary[status] += 1
+            log.warning(
+                "job=%s platform=%s status=%s retry_delay=%ss error=%s",
+                job.id,
+                job.platform,
+                status,
+                retry_delay,
+                str(exc),
+            )
+    return summary

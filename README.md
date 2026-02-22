@@ -23,6 +23,7 @@
 - `ai_content_engine/` - пакет з логікою генерації, CLI та експортом.
 - `examples/long_form_transcript.txt` - приклад вхідного long-form контенту.
 - `workflows/n8n_smm_2026_template.json` - шаблон n8n workflow для автоматизації.
+- `workflows/n8n_social_webhooks_template.json` - шаблон n8n webhook-ів для Instagram/TikTok/LinkedIn/X.
 - `tests/` - базові unit-тести.
 
 ## Швидкий старт (CLI)
@@ -111,6 +112,84 @@ python3 -m ai_content_engine.cli \
 ```
 
 У веб-формі це ті самі перемикачі в блоці **Auto publish**.
+
+## Реальні конектори Instagram/TikTok/LinkedIn/X через n8n / Make
+
+Для соцмереж додано orchestration-конектори через webhooks + чергу з ретраями.
+
+### 1) Налаштуй webhooks
+
+У `.env.example` вже є змінні для:
+
+- generic:
+  - `INSTAGRAM_WEBHOOK_URL`
+  - `TIKTOK_WEBHOOK_URL`
+  - `LINKEDIN_WEBHOOK_URL`
+  - `X_WEBHOOK_URL`
+- n8n:
+  - `N8N_INSTAGRAM_WEBHOOK_URL`
+  - `N8N_TIKTOK_WEBHOOK_URL`
+  - `N8N_LINKEDIN_WEBHOOK_URL`
+  - `N8N_X_WEBHOOK_URL`
+- Make:
+  - `MAKE_INSTAGRAM_WEBHOOK_URL`
+  - `MAKE_TIKTOK_WEBHOOK_URL`
+  - `MAKE_LINKEDIN_WEBHOOK_URL`
+  - `MAKE_X_WEBHOOK_URL`
+
+Опційно:
+
+- `SOCIAL_WEBHOOK_BEARER_TOKEN` або платформні токени (`INSTAGRAM_WEBHOOK_BEARER_TOKEN` тощо)
+- `SOCIAL_WEBHOOK_TIMEOUT_SECONDS`
+- `SOCIAL_WEBHOOK_HEADER_NAME` / `SOCIAL_WEBHOOK_HEADER_VALUE`
+
+### 2) Постав jobs у queue
+
+```bash
+python3 -m ai_content_engine.cli \
+  --input examples/long_form_transcript.txt \
+  --queue-platforms instagram,tiktok,linkedin,x \
+  --queue-db output/publish_queue.db \
+  --queue-log output/publish_queue.log
+```
+
+### 3) Оброби queue worker-ом (разово)
+
+```bash
+python3 -m ai_content_engine.queue_worker \
+  --platforms instagram,tiktok,linkedin,x \
+  --provider auto \
+  --queue-db output/publish_queue.db \
+  --queue-log output/publish_queue.log \
+  --limit 50 \
+  --retry-base-seconds 5 \
+  --retry-max-seconds 300
+```
+
+За замовчуванням worker працює в **dry-run** режимі.
+Для реальних webhook викликів додай:
+
+```bash
+--live
+```
+
+### 4) One-shot режим (enqueue + process once)
+
+```bash
+python3 -m ai_content_engine.cli \
+  --input examples/long_form_transcript.txt \
+  --queue-platforms instagram,tiktok,linkedin,x \
+  --orchestration-provider n8n \
+  --queue-process-once \
+  --publish-live
+```
+
+### Як працюють ретраї, логи та queue
+
+- Queue: SQLite (`output/publish_queue.db`)
+- Логи: file logger (`output/publish_queue.log`)
+- Retry policy: exponential backoff (`base * 2^(attempt-1)`, з upper cap)
+- Статуси jobs: `queued`, `processing`, `retry`, `success`, `failed`
 
 ## Тести
 

@@ -14,9 +14,11 @@ from pydantic import BaseModel, Field
 from .io import write_outputs
 from .models import CreatorContext
 from .providers import build_engine
+from .publish_queue import PublishQueue, configure_queue_logger, process_queue_once
 from .publishers import build_publisher_from_env
+from .social_orchestration import build_social_connectors_from_env, parse_platforms
 
-app = FastAPI(title="SMM 2026 AI Content Engine", version="0.2.0")
+app = FastAPI(title="SMM 2026 AI Content Engine", version="0.3.0")
 
 
 HOME_HTML = """
@@ -38,7 +40,7 @@ HOME_HTML = """
   <body>
     <h1>SMM 2026 AI Content Engine</h1>
     <p class="muted">
-      Генерація мультиплатформного контент-плану з long-form тексту + опціональний автопостинг у Buffer/Telegram.
+      Генерація мультиплатформного контент-плану з long-form тексту + опціональний автопостинг та social queue.
     </p>
     <form method="post" action="/generate">
       <label>Transcript / long-form текст</label>
@@ -92,10 +94,64 @@ HOME_HTML = """
       </div>
 
       <fieldset>
-        <legend>Auto publish</legend>
+        <legend>Auto publish (direct)</legend>
         <label><input type="checkbox" name="publish_buffer" /> Buffer</label>
         <label><input type="checkbox" name="publish_telegram" /> Telegram</label>
         <label><input type="checkbox" name="publish_live" /> Live mode (by default dry-run)</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Social queue via n8n / Make webhooks</legend>
+        <div class="grid">
+          <div>
+            <label>Queue platforms (comma-separated)</label>
+            <input type="text" name="queue_platforms" value="" placeholder="instagram,tiktok,linkedin,x" />
+          </div>
+          <div>
+            <label>Orchestration provider</label>
+            <select name="orchestration_provider">
+              <option value="auto">auto</option>
+              <option value="n8n">n8n</option>
+              <option value="make">make</option>
+              <option value="generic">generic</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid">
+          <div>
+            <label>Queue DB path</label>
+            <input type="text" name="queue_db" value="output/publish_queue.db" />
+          </div>
+          <div>
+            <label>Queue log path</label>
+            <input type="text" name="queue_log" value="output/publish_queue.log" />
+          </div>
+        </div>
+
+        <div class="grid">
+          <div>
+            <label>Max attempts</label>
+            <input type="number" name="queue_max_attempts" min="1" value="5" />
+          </div>
+          <div>
+            <label>Process limit</label>
+            <input type="number" name="queue_limit" min="1" value="50" />
+          </div>
+        </div>
+
+        <div class="grid">
+          <div>
+            <label>Retry base (seconds)</label>
+            <input type="number" name="queue_retry_base_seconds" min="0" value="5" />
+          </div>
+          <div>
+            <label>Retry max (seconds)</label>
+            <input type="number" name="queue_retry_max_seconds" min="0" value="300" />
+          </div>
+        </div>
+
+        <label><input type="checkbox" name="queue_process_once" /> Process queue once now</label>
       </fieldset>
 
       <div class="actions">
@@ -120,6 +176,15 @@ class GeneratePayload(BaseModel):
     publish_buffer: bool = False
     publish_telegram: bool = False
     publish_live: bool = False
+    queue_platforms: str = ""
+    queue_db: str = "output/publish_queue.db"
+    queue_log: str = "output/publish_queue.log"
+    queue_max_attempts: int = Field(default=5, ge=1)
+    queue_limit: int = Field(default=50, ge=1)
+    queue_retry_base_seconds: int = Field(default=5, ge=0)
+    queue_retry_max_seconds: int = Field(default=300, ge=0)
+    queue_process_once: bool = False
+    orchestration_provider: Literal["auto", "n8n", "make", "generic"] = "auto"
 
 
 def _run_generation(payload: GeneratePayload) -> dict:
@@ -132,12 +197,11 @@ def _run_generation(payload: GeneratePayload) -> dict:
     engine = build_engine(payload.provider, payload.model)
     result = engine.generate(transcript=payload.transcript, context=context, days=payload.days)
 
-    run_id = dt.datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    run_id = dt.datetime.now(dt.UTC).strftime("%Y%m%d-%H%M%S")
     output_dir = Path(payload.output_dir) / run_id
     paths = write_outputs(result=result, output_dir=output_dir)
 
     publish_data = None
-    warnings: list[str] = []
     if payload.publish_buffer or payload.publish_telegram:
         publisher, warnings = build_publisher_from_env(
             use_buffer=payload.publish_buffer,
@@ -151,6 +215,43 @@ def _run_generation(payload: GeneratePayload) -> dict:
         elif warnings:
             publish_data = {"dry_run": not payload.publish_live, "events": [], "warnings": warnings}
 
+    queue_report = None
+    if payload.queue_platforms.strip():
+        queue_platforms = parse_platforms(payload.queue_platforms)
+        queue = PublishQueue(Path(payload.queue_db))
+        enqueued = queue.enqueue_assets(
+            assets=result.assets,
+            target_platforms=queue_platforms,
+            max_attempts=payload.queue_max_attempts,
+        )
+
+        queue_report = {
+            "platforms": queue_platforms,
+            "enqueued": enqueued,
+            "stats_before_process": queue.stats(),
+            "db_path": payload.queue_db,
+            "log_path": payload.queue_log,
+        }
+
+        if payload.queue_process_once:
+            connectors, warnings = build_social_connectors_from_env(
+                queue_platforms,
+                provider=payload.orchestration_provider,
+            )
+            logger = configure_queue_logger(Path(payload.queue_log))
+            summary = process_queue_once(
+                queue=queue,
+                connectors=connectors,
+                dry_run=not payload.publish_live,
+                limit=payload.queue_limit,
+                retry_base_seconds=payload.queue_retry_base_seconds,
+                retry_max_seconds=payload.queue_retry_max_seconds,
+                logger=logger,
+            )
+            queue_report["process_summary"] = summary
+            queue_report["warnings"] = warnings
+            queue_report["stats_after_process"] = queue.stats()
+
     return {
         "summary": result.summary,
         "key_messages": result.key_messages,
@@ -158,6 +259,7 @@ def _run_generation(payload: GeneratePayload) -> dict:
         "calendar_items": len(result.calendar),
         "output_paths": {name: str(path) for name, path in paths.items()},
         "publish_report": publish_data,
+        "queue_report": queue_report,
         "metadata": result.metadata,
     }
 
@@ -186,6 +288,22 @@ def _render_result_html(report: dict) -> str:
             f"<ul>{events}</ul>"
         )
 
+    queue_section = ""
+    if report.get("queue_report") is not None:
+        queue = report["queue_report"]
+        warnings_html = "".join(f"<li>{html.escape(item)}</li>" for item in queue.get("warnings", []))
+        queue_section = (
+            "<h2>Queue report</h2>"
+            f"<p>Platforms: {html.escape(', '.join(queue.get('platforms', [])))}</p>"
+            f"<p>Enqueued jobs: <b>{queue.get('enqueued', 0)}</b></p>"
+            f"<p>DB: <code>{html.escape(queue.get('db_path', ''))}</code></p>"
+            f"<p>Log: <code>{html.escape(queue.get('log_path', ''))}</code></p>"
+            f"<p>Stats before: <code>{html.escape(str(queue.get('stats_before_process', {})))}</code></p>"
+            f"<p>Process summary: <code>{html.escape(str(queue.get('process_summary', {})))}</code></p>"
+            f"<p>Stats after: <code>{html.escape(str(queue.get('stats_after_process', {})))}</code></p>"
+            f"<ul>{warnings_html}</ul>"
+        )
+
     return f"""
 <!doctype html>
 <html>
@@ -199,6 +317,7 @@ def _render_result_html(report: dict) -> str:
     <h2>Output files</h2>
     <ul>{paths_html}</ul>
     {publish_section}
+    {queue_section}
     <p><a href="/">Back</a></p>
   </body>
 </html>
@@ -217,7 +336,10 @@ def health() -> dict[str, str]:
 
 @app.post("/api/generate")
 def generate_api(payload: GeneratePayload) -> JSONResponse:
-    return JSONResponse(_run_generation(payload))
+    try:
+        return JSONResponse(_run_generation(payload))
+    except (ValueError, RuntimeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
 
 
 @app.post("/generate", response_class=HTMLResponse)
@@ -234,7 +356,17 @@ def generate_form(
     publish_buffer: str | None = Form(default=None),
     publish_telegram: str | None = Form(default=None),
     publish_live: str | None = Form(default=None),
+    queue_platforms: str = Form(""),
+    queue_db: str = Form("output/publish_queue.db"),
+    queue_log: str = Form("output/publish_queue.log"),
+    queue_max_attempts: int = Form(5),
+    queue_limit: int = Form(50),
+    queue_retry_base_seconds: int = Form(5),
+    queue_retry_max_seconds: int = Form(300),
+    queue_process_once: str | None = Form(default=None),
+    orchestration_provider: str = Form("auto"),
 ) -> HTMLResponse:
+    provider_value = orchestration_provider if orchestration_provider in ("auto", "n8n", "make", "generic") else "auto"
     payload = GeneratePayload(
         transcript=transcript,
         provider=provider,
@@ -248,8 +380,23 @@ def generate_form(
         publish_buffer=publish_buffer is not None,
         publish_telegram=publish_telegram is not None,
         publish_live=publish_live is not None,
+        queue_platforms=queue_platforms,
+        queue_db=queue_db,
+        queue_log=queue_log,
+        queue_max_attempts=queue_max_attempts,
+        queue_limit=queue_limit,
+        queue_retry_base_seconds=queue_retry_base_seconds,
+        queue_retry_max_seconds=queue_retry_max_seconds,
+        queue_process_once=queue_process_once is not None,
+        orchestration_provider=provider_value,
     )
-    report = _run_generation(payload)
+    try:
+        report = _run_generation(payload)
+    except (ValueError, RuntimeError) as exc:
+        return HTMLResponse(
+            f"<html><body><h2>Error</h2><p>{html.escape(str(exc))}</p><p><a href='/'>Back</a></p></body></html>",
+            status_code=400,
+        )
     return HTMLResponse(_render_result_html(report))
 
 

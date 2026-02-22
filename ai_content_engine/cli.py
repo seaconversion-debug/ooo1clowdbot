@@ -5,8 +5,10 @@ from pathlib import Path
 
 from .io import write_outputs
 from .models import CreatorContext
+from .publish_queue import PublishQueue, configure_queue_logger, process_queue_once
 from .providers import build_engine
 from .publishers import build_publisher_from_env
+from .social_orchestration import build_social_connectors_from_env, parse_platforms
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,6 +43,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--publish-live",
         action="store_true",
         help="By default publishing works in dry-run mode. Use this flag for real API calls.",
+    )
+    parser.add_argument(
+        "--queue-platforms",
+        default="",
+        help="Queue social jobs for these platforms (comma separated: instagram,tiktok,linkedin,x).",
+    )
+    parser.add_argument("--queue-db", default="output/publish_queue.db")
+    parser.add_argument("--queue-log", default="output/publish_queue.log")
+    parser.add_argument("--queue-max-attempts", type=int, default=5)
+    parser.add_argument("--queue-limit", type=int, default=50)
+    parser.add_argument("--queue-retry-base-seconds", type=int, default=5)
+    parser.add_argument("--queue-retry-max-seconds", type=int, default=300)
+    parser.add_argument(
+        "--orchestration-provider",
+        choices=("auto", "n8n", "make", "generic"),
+        default="auto",
+    )
+    parser.add_argument(
+        "--queue-process-once",
+        action="store_true",
+        help="Immediately process due queue jobs once after enqueue.",
     )
     return parser
 
@@ -90,6 +113,42 @@ def main() -> None:
         for event in report.events:
             status = "ok" if event.ok else "error"
             print(f"publish[{status}] {event.channel} {event.asset_id}: {event.message}")
+
+    if args.queue_platforms.strip():
+        try:
+            queue_platforms = parse_platforms(args.queue_platforms)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+
+        queue = PublishQueue(Path(args.queue_db))
+        enqueued = queue.enqueue_assets(
+            assets=result.assets,
+            target_platforms=queue_platforms,
+            max_attempts=args.queue_max_attempts,
+        )
+        print(f"Queued social jobs: {enqueued}")
+        print(f"Queue stats: {queue.stats()}")
+
+        if args.queue_process_once:
+            connectors, warnings = build_social_connectors_from_env(
+                queue_platforms,
+                provider=args.orchestration_provider,
+            )
+            for warning in warnings:
+                print(f"warning: {warning}")
+
+            logger = configure_queue_logger(Path(args.queue_log))
+            summary = process_queue_once(
+                queue=queue,
+                connectors=connectors,
+                dry_run=not args.publish_live,
+                limit=args.queue_limit,
+                retry_base_seconds=args.queue_retry_base_seconds,
+                retry_max_seconds=args.queue_retry_max_seconds,
+                logger=logger,
+            )
+            print(f"Queue processing summary: {summary}")
+            print(f"Queue stats after processing: {queue.stats()}")
 
 
 if __name__ == "__main__":

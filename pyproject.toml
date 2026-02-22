@@ -19,6 +19,7 @@ dependencies = [
 [project.scripts]
 ai-content-engine = "ai_content_engine.cli:main"
 ai-content-engine-web = "ai_content_engine.webapp:main"
+ai-content-engine-queue-worker = "ai_content_engine.queue_worker:main"
 
 [tool.setuptools]
 packages = ["ai_content_engine"]

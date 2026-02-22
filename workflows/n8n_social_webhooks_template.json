@@ -1,0 +1,170 @@
+{
+  "name": "SMM 2026 Social Publish Webhooks",
+  "nodes": [
+    {
+      "id": "instagram-webhook",
+      "name": "Instagram Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        220,
+        120
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "publish/instagram",
+        "responseMode": "responseNode"
+      }
+    },
+    {
+      "id": "tiktok-webhook",
+      "name": "TikTok Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        220,
+        280
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "publish/tiktok",
+        "responseMode": "responseNode"
+      }
+    },
+    {
+      "id": "linkedin-webhook",
+      "name": "LinkedIn Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        220,
+        440
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "publish/linkedin",
+        "responseMode": "responseNode"
+      }
+    },
+    {
+      "id": "x-webhook",
+      "name": "X Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        220,
+        600
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "publish/x",
+        "responseMode": "responseNode"
+      }
+    },
+    {
+      "id": "ok-instagram",
+      "name": "Respond Instagram",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        560,
+        120
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true,\n  \"platform\": \"instagram\",\n  \"id\": \"{{$json.asset_id || $json.asset?.id || ''}}\"\n}"
+      }
+    },
+    {
+      "id": "ok-tiktok",
+      "name": "Respond TikTok",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        560,
+        280
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true,\n  \"platform\": \"tiktok\",\n  \"id\": \"{{$json.asset_id || $json.asset?.id || ''}}\"\n}"
+      }
+    },
+    {
+      "id": "ok-linkedin",
+      "name": "Respond LinkedIn",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        560,
+        440
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true,\n  \"platform\": \"linkedin\",\n  \"id\": \"{{$json.asset_id || $json.asset?.id || ''}}\"\n}"
+      }
+    },
+    {
+      "id": "ok-x",
+      "name": "Respond X",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        560,
+        600
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\n  \"ok\": true,\n  \"platform\": \"x\",\n  \"id\": \"{{$json.asset_id || $json.asset?.id || ''}}\"\n}"
+      }
+    }
+  ],
+  "connections": {
+    "Instagram Webhook": {
+      "main": [
+        [
+          {
+            "node": "Respond Instagram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "TikTok Webhook": {
+      "main": [
+        [
+          {
+            "node": "Respond TikTok",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LinkedIn Webhook": {
+      "main": [
+        [
+          {
+            "node": "Respond LinkedIn",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "X Webhook": {
+      "main": [
+        [
+          {
+            "node": "Respond X",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {},
+  "versionId": "1"
+}
