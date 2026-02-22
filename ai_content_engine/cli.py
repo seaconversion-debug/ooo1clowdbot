@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 
-from .engine import HeuristicContentEngine, OpenAIContentEngine
 from .io import write_outputs
 from .models import CreatorContext
+from .providers import build_engine
+from .publishers import build_publisher_from_env
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -27,17 +27,22 @@ def build_parser() -> argparse.ArgumentParser:
         default="AI Content Engine checklist",
         help="Lead magnet or offer used in CTA blocks.",
     )
+    parser.add_argument(
+        "--publish-buffer",
+        action="store_true",
+        help="Send generated assets to Buffer (requires env vars).",
+    )
+    parser.add_argument(
+        "--publish-telegram",
+        action="store_true",
+        help="Send generated assets to Telegram (requires env vars).",
+    )
+    parser.add_argument(
+        "--publish-live",
+        action="store_true",
+        help="By default publishing works in dry-run mode. Use this flag for real API calls.",
+    )
     return parser
-
-
-def _build_engine(provider: str, model: str):
-    if provider == "openai":
-        api_key = os.getenv("OPENAI_API_KEY", "").strip()
-        if not api_key:
-            raise SystemExit("OPENAI_API_KEY is required when --provider openai.")
-        base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions")
-        return OpenAIContentEngine(api_key=api_key, model=model, base_url=base_url)
-    return HeuristicContentEngine()
 
 
 def main() -> None:
@@ -53,7 +58,11 @@ def main() -> None:
         lead_offer=args.lead_offer,
     )
 
-    engine = _build_engine(args.provider, args.model)
+    try:
+        engine = build_engine(args.provider, args.model)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+
     result = engine.generate(transcript=transcript, context=context, days=args.days)
     paths = write_outputs(result=result, output_dir=Path(args.output_dir))
 
@@ -61,6 +70,26 @@ def main() -> None:
     print(f"Summary: {result.summary}")
     for name, path in paths.items():
         print(f"{name}: {path}")
+
+    if args.publish_buffer or args.publish_telegram:
+        publisher, warnings = build_publisher_from_env(
+            use_buffer=args.publish_buffer,
+            use_telegram=args.publish_telegram,
+            dry_run=not args.publish_live,
+        )
+        for warning in warnings:
+            print(f"warning: {warning}")
+
+        if publisher is None:
+            print("Publishing skipped: no configured publisher available.")
+            return
+
+        report = publisher.publish_assets(result.assets)
+        report.warnings.extend(warnings)
+        print(f"Publish dry-run: {report.dry_run}")
+        for event in report.events:
+            status = "ok" if event.ok else "error"
+            print(f"publish[{status}] {event.channel} {event.asset_id}: {event.message}")
 
 
 if __name__ == "__main__":

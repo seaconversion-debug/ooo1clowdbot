@@ -9,6 +9,15 @@ description = "AI content repurposing engine inspired by SMM 2026 workflow"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Cursor Cloud Agent" }]
+dependencies = [
+  "fastapi",
+  "python-multipart",
+  "uvicorn",
+]
+
+[project.scripts]
+ai-content-engine = "ai_content_engine.cli:main"
+ai-content-engine-web = "ai_content_engine.webapp:main"
 
 [tool.setuptools]
 packages = ["ai_content_engine"]
