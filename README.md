@@ -150,7 +150,8 @@ python3 -m ai_content_engine.cli \
   --input examples/long_form_transcript.txt \
   --queue-platforms instagram,tiktok,linkedin,x \
   --queue-db output/publish_queue.db \
-  --queue-log output/publish_queue.log
+  --queue-log output/publish_queue.log \
+  --queue-max-attempts 5
 ```
 
 ### 3) Оброби queue worker-ом (разово)
@@ -162,6 +163,8 @@ python3 -m ai_content_engine.queue_worker \
   --queue-db output/publish_queue.db \
   --queue-log output/publish_queue.log \
   --limit 50 \
+  --batch-size 20 \
+  --rate-limit-per-second 2 \
   --retry-base-seconds 5 \
   --retry-max-seconds 300
 ```
@@ -181,15 +184,21 @@ python3 -m ai_content_engine.cli \
   --queue-platforms instagram,tiktok,linkedin,x \
   --orchestration-provider n8n \
   --queue-process-once \
+  --queue-batch-size 20 \
+  --queue-rate-limit-per-second 2 \
   --publish-live
 ```
 
-### Як працюють ретраї, логи та queue
+### Як працюють idempotency, DLQ, batching, rate-limit
 
 - Queue: SQLite (`output/publish_queue.db`)
 - Логи: file logger (`output/publish_queue.log`)
+- Idempotency key: SHA-256 від `(platform + payload)`; дублікати не ставляться повторно.
+- Dead-letter queue: таблиця `dead_letter_jobs` для задач, що вичерпали `max_attempts`.
 - Retry policy: exponential backoff (`base * 2^(attempt-1)`, з upper cap)
 - Статуси jobs: `queued`, `processing`, `retry`, `success`, `failed`
+- Batch processing: обробка порціями (`--batch-size` / `--queue-batch-size`)
+- Rate-limit control (prod/live): `--rate-limit-per-second` / `--queue-rate-limit-per-second`
 
 ## Тести
 

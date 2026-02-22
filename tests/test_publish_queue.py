@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ai_content_engine.models import ContentAsset
 from ai_content_engine.publish_queue import PublishQueue, process_queue_once
@@ -19,9 +20,9 @@ class FakeConnector:
 
 
 class PublishQueueTests(unittest.TestCase):
-    def _asset(self, platform: str = "instagram") -> ContentAsset:
+    def _asset(self, platform: str = "instagram", suffix: str = "1") -> ContentAsset:
         return ContentAsset(
-            id=f"{platform}-1",
+            id=f"{platform}-{suffix}",
             platform=platform,
             format="post",
             hook="Hook",
@@ -39,6 +40,26 @@ class PublishQueueTests(unittest.TestCase):
                 max_attempts=3,
             )
             self.assertEqual(count, 1)
+            stats = queue.stats()
+            self.assertEqual(stats["queued"], 1)
+
+    def test_enqueue_idempotency_skips_duplicate_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            queue = PublishQueue(Path(temp_dir) / "queue.db")
+            assets = [self._asset("instagram", "a")]
+            first = queue.enqueue_assets_report(
+                assets=assets,
+                target_platforms=["instagram"],
+                max_attempts=3,
+            )
+            second = queue.enqueue_assets_report(
+                assets=assets,
+                target_platforms=["instagram"],
+                max_attempts=3,
+            )
+            self.assertEqual(first.created, 1)
+            self.assertEqual(second.created, 0)
+            self.assertEqual(second.duplicate, 1)
             stats = queue.stats()
             self.assertEqual(stats["queued"], 1)
 
@@ -72,6 +93,7 @@ class PublishQueueTests(unittest.TestCase):
             stats = queue.stats()
             self.assertEqual(stats["success"], 1)
             self.assertEqual(stats["failed"], 0)
+            self.assertEqual(stats["dead_letter"], 0)
 
     def test_missing_connector_fails_when_attempts_exhausted(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -91,6 +113,31 @@ class PublishQueueTests(unittest.TestCase):
             self.assertEqual(summary["failed"], 1)
             stats = queue.stats()
             self.assertEqual(stats["failed"], 1)
+            self.assertEqual(stats["dead_letter"], 1)
+            self.assertEqual(queue.dead_letter_count(), 1)
+
+    def test_rate_limit_applies_sleep_in_live_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            queue = PublishQueue(Path(temp_dir) / "queue.db")
+            queue.enqueue_assets(
+                assets=[self._asset("instagram", "1"), self._asset("instagram", "2")],
+                target_platforms=["instagram"],
+                max_attempts=1,
+            )
+            connector = FakeConnector(fail_times=0)
+
+            with patch("ai_content_engine.publish_queue.time.monotonic", side_effect=[0, 0, 0, 0, 0]):
+                with patch("ai_content_engine.publish_queue.time.sleep") as mocked_sleep:
+                    process_queue_once(
+                        queue=queue,
+                        connectors={"instagram": connector},
+                        dry_run=False,
+                        batch_size=2,
+                        rate_limit_per_second=2.0,
+                        retry_base_seconds=0,
+                        retry_max_seconds=0,
+                    )
+            self.assertGreaterEqual(mocked_sleep.call_count, 1)
 
 
 if __name__ == "__main__":

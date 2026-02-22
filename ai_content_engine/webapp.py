@@ -142,6 +142,17 @@ HOME_HTML = """
 
         <div class="grid">
           <div>
+            <label>Batch size</label>
+            <input type="number" name="queue_batch_size" min="1" value="20" />
+          </div>
+          <div>
+            <label>Rate limit (req/sec, 0 to disable)</label>
+            <input type="number" name="queue_rate_limit_per_second" min="0" step="0.1" value="0" />
+          </div>
+        </div>
+
+        <div class="grid">
+          <div>
             <label>Retry base (seconds)</label>
             <input type="number" name="queue_retry_base_seconds" min="0" value="5" />
           </div>
@@ -181,6 +192,8 @@ class GeneratePayload(BaseModel):
     queue_log: str = "output/publish_queue.log"
     queue_max_attempts: int = Field(default=5, ge=1)
     queue_limit: int = Field(default=50, ge=1)
+    queue_batch_size: int = Field(default=20, ge=1)
+    queue_rate_limit_per_second: float = Field(default=0.0, ge=0)
     queue_retry_base_seconds: int = Field(default=5, ge=0)
     queue_retry_max_seconds: int = Field(default=300, ge=0)
     queue_process_once: bool = False
@@ -219,7 +232,7 @@ def _run_generation(payload: GeneratePayload) -> dict:
     if payload.queue_platforms.strip():
         queue_platforms = parse_platforms(payload.queue_platforms)
         queue = PublishQueue(Path(payload.queue_db))
-        enqueued = queue.enqueue_assets(
+        enqueue_report = queue.enqueue_assets_report(
             assets=result.assets,
             target_platforms=queue_platforms,
             max_attempts=payload.queue_max_attempts,
@@ -227,7 +240,9 @@ def _run_generation(payload: GeneratePayload) -> dict:
 
         queue_report = {
             "platforms": queue_platforms,
-            "enqueued": enqueued,
+            "enqueued_created": enqueue_report.created,
+            "enqueued_duplicate": enqueue_report.duplicate,
+            "enqueued_total": enqueue_report.total,
             "stats_before_process": queue.stats(),
             "db_path": payload.queue_db,
             "log_path": payload.queue_log,
@@ -244,6 +259,8 @@ def _run_generation(payload: GeneratePayload) -> dict:
                 connectors=connectors,
                 dry_run=not payload.publish_live,
                 limit=payload.queue_limit,
+                batch_size=payload.queue_batch_size,
+                rate_limit_per_second=payload.queue_rate_limit_per_second,
                 retry_base_seconds=payload.queue_retry_base_seconds,
                 retry_max_seconds=payload.queue_retry_max_seconds,
                 logger=logger,
@@ -295,7 +312,8 @@ def _render_result_html(report: dict) -> str:
         queue_section = (
             "<h2>Queue report</h2>"
             f"<p>Platforms: {html.escape(', '.join(queue.get('platforms', [])))}</p>"
-            f"<p>Enqueued jobs: <b>{queue.get('enqueued', 0)}</b></p>"
+            f"<p>Enqueued jobs: <b>created={queue.get('enqueued_created', 0)} "
+            f"duplicate={queue.get('enqueued_duplicate', 0)} total={queue.get('enqueued_total', 0)}</b></p>"
             f"<p>DB: <code>{html.escape(queue.get('db_path', ''))}</code></p>"
             f"<p>Log: <code>{html.escape(queue.get('log_path', ''))}</code></p>"
             f"<p>Stats before: <code>{html.escape(str(queue.get('stats_before_process', {})))}</code></p>"
@@ -361,6 +379,8 @@ def generate_form(
     queue_log: str = Form("output/publish_queue.log"),
     queue_max_attempts: int = Form(5),
     queue_limit: int = Form(50),
+    queue_batch_size: int = Form(20),
+    queue_rate_limit_per_second: float = Form(0),
     queue_retry_base_seconds: int = Form(5),
     queue_retry_max_seconds: int = Form(300),
     queue_process_once: str | None = Form(default=None),
@@ -385,6 +405,8 @@ def generate_form(
         queue_log=queue_log,
         queue_max_attempts=queue_max_attempts,
         queue_limit=queue_limit,
+        queue_batch_size=queue_batch_size,
+        queue_rate_limit_per_second=queue_rate_limit_per_second,
         queue_retry_base_seconds=queue_retry_base_seconds,
         queue_retry_max_seconds=queue_retry_max_seconds,
         queue_process_once=queue_process_once is not None,

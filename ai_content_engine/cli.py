@@ -53,6 +53,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--queue-log", default="output/publish_queue.log")
     parser.add_argument("--queue-max-attempts", type=int, default=5)
     parser.add_argument("--queue-limit", type=int, default=50)
+    parser.add_argument("--queue-batch-size", type=int, default=20)
+    parser.add_argument("--queue-rate-limit-per-second", type=float, default=0.0)
     parser.add_argument("--queue-retry-base-seconds", type=int, default=5)
     parser.add_argument("--queue-retry-max-seconds", type=int, default=300)
     parser.add_argument(
@@ -121,12 +123,15 @@ def main() -> None:
             raise SystemExit(str(exc)) from exc
 
         queue = PublishQueue(Path(args.queue_db))
-        enqueued = queue.enqueue_assets(
+        enqueue_report = queue.enqueue_assets_report(
             assets=result.assets,
             target_platforms=queue_platforms,
             max_attempts=args.queue_max_attempts,
         )
-        print(f"Queued social jobs: {enqueued}")
+        print(
+            "Queued social jobs: "
+            f"created={enqueue_report.created} duplicate={enqueue_report.duplicate} total={enqueue_report.total}"
+        )
         print(f"Queue stats: {queue.stats()}")
 
         if args.queue_process_once:
@@ -143,6 +148,8 @@ def main() -> None:
                 connectors=connectors,
                 dry_run=not args.publish_live,
                 limit=args.queue_limit,
+                batch_size=args.queue_batch_size,
+                rate_limit_per_second=args.queue_rate_limit_per_second,
                 retry_base_seconds=args.queue_retry_base_seconds,
                 retry_max_seconds=args.queue_retry_max_seconds,
                 logger=logger,

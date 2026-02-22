@@ -1,10 +1,25 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 from .publish_queue import PublishQueue, configure_queue_logger, process_queue_once
 from .social_orchestration import build_social_connectors_from_env, parse_platforms
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,9 +40,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Webhook provider mode.",
     )
-    parser.add_argument("--limit", type=int, default=50)
-    parser.add_argument("--retry-base-seconds", type=int, default=5)
-    parser.add_argument("--retry-max-seconds", type=int, default=300)
+    parser.add_argument("--limit", type=int, default=_env_int("QUEUE_LIMIT", 50))
+    parser.add_argument("--batch-size", type=int, default=_env_int("QUEUE_BATCH_SIZE", 20))
+    parser.add_argument(
+        "--rate-limit-per-second",
+        type=float,
+        default=_env_float("QUEUE_RATE_LIMIT_PER_SECOND", 0.0),
+        help="Global publish request rate limit for live mode (0 disables throttling).",
+    )
+    parser.add_argument("--retry-base-seconds", type=int, default=_env_int("QUEUE_RETRY_BASE_SECONDS", 5))
+    parser.add_argument("--retry-max-seconds", type=int, default=_env_int("QUEUE_RETRY_MAX_SECONDS", 300))
     parser.add_argument(
         "--live",
         action="store_true",
@@ -51,6 +73,8 @@ def main() -> None:
         connectors=connectors,
         dry_run=not args.live,
         limit=args.limit,
+        batch_size=args.batch_size,
+        rate_limit_per_second=args.rate_limit_per_second,
         retry_base_seconds=args.retry_base_seconds,
         retry_max_seconds=args.retry_max_seconds,
         logger=logger,
