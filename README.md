@@ -315,6 +315,8 @@ python3 -m ai_content_engine.review_worker \
   --queue-platforms instagram,tiktok,linkedin,x
 ```
 
+> Якщо `--queue-platforms` не задано, worker автоматично візьме тільки підтримувані social-платформи (`instagram,tiktok,linkedin,x`) і пропустить інші (наприклад `telegram`) без падіння.
+
 Результати:
 
 - `review_report.json`

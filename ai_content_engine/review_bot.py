@@ -8,7 +8,7 @@ from typing import Any
 
 from .models import ContentAsset
 from .publish_queue import PublishQueue
-from .social_orchestration import parse_platforms
+from .social_orchestration import SUPPORTED_SOCIAL_PLATFORMS, parse_platforms
 
 
 def _parse_as_of(as_of: str | None) -> dt.datetime:
@@ -373,9 +373,14 @@ def enqueue_variant_assets(
                 predicted_profit_score=float(item.get("predicted_profit_score", 0.0)),
             )
         )
-    platforms = parse_platforms(queue_platforms) if queue_platforms.strip() else sorted(
-        {asset.platform for asset in assets if asset.platform}
-    )
+    if queue_platforms.strip():
+        platforms = parse_platforms(queue_platforms)
+        skipped_platforms: list[str] = []
+    else:
+        inferred = sorted({asset.platform for asset in assets if asset.platform})
+        allowed = set(SUPPORTED_SOCIAL_PLATFORMS)
+        platforms = [platform for platform in inferred if platform in allowed]
+        skipped_platforms = [platform for platform in inferred if platform not in allowed]
     queue = PublishQueue(Path(queue_db))
     enqueue_report = queue.enqueue_assets_report(
         assets=assets,
@@ -384,6 +389,7 @@ def enqueue_variant_assets(
     )
     return {
         "platforms": platforms,
+        "skipped_platforms": skipped_platforms,
         "created": enqueue_report.created,
         "duplicate": enqueue_report.duplicate,
         "total": enqueue_report.total,

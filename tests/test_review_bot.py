@@ -115,6 +115,33 @@ class ReviewBotTests(unittest.TestCase):
             self.assertEqual(summary["created"], 1)
             self.assertEqual(summary["duplicate"], 0)
 
+    def test_enqueue_variant_assets_skips_unsupported_inferred_platforms(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            queue_db = base / "queue.db"
+            variants = [
+                {
+                    "id": "telegram-broadcast-1-variant-b",
+                    "platform": "telegram",
+                    "format": "broadcast",
+                    "hook": "Hook",
+                    "body": "Body",
+                    "cta": "CTA",
+                    "source_message": "Message",
+                    "intent": "offer",
+                    "cta_route": "telegram_dm",
+                    "predicted_profit_score": 1.1,
+                }
+            ]
+            summary = enqueue_variant_assets(
+                variants=variants,
+                queue_db=queue_db,
+                max_attempts=2,
+                queue_platforms="",
+            )
+            self.assertEqual(summary["created"], 0)
+            self.assertIn("telegram", summary["skipped_platforms"])
+
 
 if __name__ == "__main__":
     unittest.main()
