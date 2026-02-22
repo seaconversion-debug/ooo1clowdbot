@@ -1,0 +1,159 @@
+{
+  "name": "SMM 2026 AI Content Engine",
+  "nodes": [
+    {
+      "id": "manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        120,
+        240
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "read-transcript",
+      "name": "Read Transcript",
+      "type": "n8n-nodes-base.readBinaryFile",
+      "typeVersion": 1,
+      "position": [
+        360,
+        240
+      ],
+      "parameters": {
+        "filePath": "/data/transcript.txt"
+      }
+    },
+    {
+      "id": "openai-strategy",
+      "name": "OpenAI Strategy",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        620,
+        240
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer {{$env.OPENAI_API_KEY}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "jsonParameters": true,
+        "options": {},
+        "bodyParametersJson": "{\n  \"model\": \"gpt-4o-mini\",\n  \"response_format\": {\"type\": \"json_object\"},\n  \"messages\": [\n    {\"role\": \"system\", \"content\": \"Build multi-platform assets from transcript and return JSON.\"},\n    {\"role\": \"user\", \"content\": \"={{$json.transcript}}\"}\n  ]\n}"
+      }
+    },
+    {
+      "id": "split-assets",
+      "name": "Split Assets",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        240
+      ],
+      "parameters": {
+        "jsCode": "const raw = JSON.parse($json.choices[0].message.content);\\nreturn (raw.assets || []).map((asset) => ({ json: asset }));"
+      }
+    },
+    {
+      "id": "schedule-buffer",
+      "name": "Schedule in Buffer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1140,
+        170
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.bufferapp.com/1/updates/create.json",
+        "sendBody": true,
+        "jsonParameters": true,
+        "bodyParametersJson": "{\n  \"text\": \"={{$json.body}}\",\n  \"profile_ids\": [\"YOUR_BUFFER_PROFILE_ID\"]\n}"
+      }
+    },
+    {
+      "id": "send-telegram",
+      "name": "Send to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1140,
+        320
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "YOUR_CHAT_ID",
+        "text": "={{$json.hook + \"\\n\\n\" + $json.body + \"\\n\\n\" + $json.cta}}"
+      }
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Read Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Transcript": {
+      "main": [
+        [
+          {
+            "node": "OpenAI Strategy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Strategy": {
+      "main": [
+        [
+          {
+            "node": "Split Assets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Assets": {
+      "main": [
+        [
+          {
+            "node": "Schedule in Buffer",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {},
+  "versionId": "1"
+}

@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smm-2026-ai-content-engine"
+version = "0.1.0"
+description = "AI content repurposing engine inspired by SMM 2026 workflow"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Cursor Cloud Agent" }]
+
+[tool.setuptools]
+packages = ["ai_content_engine"]
