@@ -73,6 +73,26 @@ python3 -m ai_content_engine.webapp --host 0.0.0.0 --port 8000
 - `http://localhost:8000/health` - healthcheck.
 - `POST /api/generate` - JSON API.
 
+## Адмін-панель MVP
+
+Після запуску webapp відкрий:
+
+- `http://localhost:8000/admin` - адмін-панель черги публікації
+
+Що є в адмінці:
+
+- Dashboard статусів queue (`queued`, `processing`, `retry`, `success`, `failed`, `dead_letter`)
+- Таблиця recent jobs
+- Таблиця dead-letter jobs
+- Кнопка `Process queue once` з live/dry-run параметрами
+- Кнопка `Requeue` для кожного dead-letter job
+
+JSON API для адмінки:
+
+- `GET /admin/api/state`
+- `POST /admin/api/process-queue`
+- `POST /admin/api/requeue-dead-letter/{dead_letter_id}`
+
 ## Режим з OpenAI
 
 За замовчуванням працює **heuristic**-режим (без API-ключів).  

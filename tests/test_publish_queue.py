@@ -116,6 +116,30 @@ class PublishQueueTests(unittest.TestCase):
             self.assertEqual(stats["dead_letter"], 1)
             self.assertEqual(queue.dead_letter_count(), 1)
 
+    def test_requeue_dead_letter_restores_job(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            queue = PublishQueue(Path(temp_dir) / "queue.db")
+            queue.enqueue_assets(
+                assets=[self._asset("instagram")],
+                target_platforms=["instagram"],
+                max_attempts=1,
+            )
+            process_queue_once(
+                queue=queue,
+                connectors={},
+                dry_run=False,
+                retry_base_seconds=0,
+                retry_max_seconds=0,
+            )
+            dead_letters = queue.list_dead_letters()
+            self.assertEqual(len(dead_letters), 1)
+            ok, message = queue.requeue_dead_letter(dead_letters[0].id)
+            self.assertTrue(ok, message)
+
+            stats = queue.stats()
+            self.assertEqual(stats["dead_letter"], 0)
+            self.assertEqual(stats["queued"], 1)
+
     def test_rate_limit_applies_sleep_in_live_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             queue = PublishQueue(Path(temp_dir) / "queue.db")

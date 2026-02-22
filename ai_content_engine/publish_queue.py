@@ -379,6 +379,97 @@ class PublishQueue:
             for row in rows
         ]
 
+    def list_jobs(self, limit: int = 100, statuses: list[str] | None = None) -> list[QueueJob]:
+        if limit < 1:
+            return []
+
+        allowed_statuses = {"queued", "processing", "retry", "success", "failed"}
+        query = "SELECT * FROM publish_jobs"
+        params: list[Any] = []
+        if statuses:
+            filtered = [status for status in statuses if status in allowed_statuses]
+            if filtered:
+                placeholders = ",".join("?" for _ in filtered)
+                query += f" WHERE status IN ({placeholders})"
+                params.extend(filtered)
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+
+        with self._connect() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+        return [self._row_to_job(row) for row in rows]
+
+    def requeue_dead_letter(self, dead_letter_id: int) -> tuple[bool, str]:
+        now = _iso(_utc_now())
+        with self._connect() as conn:
+            dead_letter = conn.execute(
+                "SELECT * FROM dead_letter_jobs WHERE id=?",
+                (dead_letter_id,),
+            ).fetchone()
+            if dead_letter is None:
+                return False, f"dead_letter_id={dead_letter_id} not found"
+
+            original_job_id = int(dead_letter["original_job_id"])
+            existing_job = conn.execute(
+                "SELECT * FROM publish_jobs WHERE id=?",
+                (original_job_id,),
+            ).fetchone()
+
+            if existing_job is not None:
+                conn.execute(
+                    """
+                    UPDATE publish_jobs
+                    SET status='queued', attempts=0, next_attempt_at=?, updated_at=?, last_error=NULL
+                    WHERE id=?
+                    """,
+                    (now, now, original_job_id),
+                )
+                target_job_id = original_job_id
+            else:
+                payload_json = str(dead_letter["payload_json"])
+                platform = str(dead_letter["platform"])
+                idempotency_key = str(dead_letter["idempotency_key"])
+                max_attempts = int(dead_letter["max_attempts"])
+
+                cursor = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO publish_jobs (
+                        platform, payload_json, idempotency_key, status, attempts, max_attempts,
+                        next_attempt_at, created_at, updated_at, last_error, external_id
+                    ) VALUES (?, ?, ?, 'queued', 0, ?, ?, ?, ?, NULL, NULL)
+                    """,
+                    (
+                        platform,
+                        payload_json,
+                        idempotency_key,
+                        max_attempts,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    row = conn.execute(
+                        "SELECT id FROM publish_jobs WHERE idempotency_key=?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if row is None:
+                        return False, "failed to requeue dead-letter job due to idempotency conflict"
+                    target_job_id = int(row["id"])
+                    conn.execute(
+                        """
+                        UPDATE publish_jobs
+                        SET status='queued', attempts=0, next_attempt_at=?, updated_at=?, last_error=NULL
+                        WHERE id=?
+                        """,
+                        (now, now, target_job_id),
+                    )
+                else:
+                    target_job_id = int(cursor.lastrowid)
+
+            conn.execute("DELETE FROM dead_letter_jobs WHERE id=?", (dead_letter_id,))
+            return True, f"dead_letter_id={dead_letter_id} requeued as job_id={target_job_id}"
+
 
 def compute_retry_delay_seconds(
     *,

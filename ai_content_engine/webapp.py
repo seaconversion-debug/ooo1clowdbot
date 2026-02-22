@@ -3,11 +3,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import html
+import json
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import uvicorn
-from fastapi import FastAPI, Form
+from fastapi import FastAPI, Form, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -19,6 +20,10 @@ from .publishers import build_publisher_from_env
 from .social_orchestration import build_social_connectors_from_env, parse_platforms
 
 app = FastAPI(title="SMM 2026 AI Content Engine", version="0.3.0")
+
+ADMIN_DEFAULT_QUEUE_DB = "output/publish_queue.db"
+ADMIN_DEFAULT_QUEUE_LOG = "output/publish_queue.log"
+ADMIN_DEFAULT_PLATFORMS = "instagram,tiktok,linkedin,x"
 
 
 HOME_HTML = """
@@ -209,6 +214,221 @@ class GeneratePayload(BaseModel):
     orchestration_provider: Literal["auto", "n8n", "make", "generic"] = "auto"
 
 
+class AdminProcessPayload(BaseModel):
+    queue_db: str = ADMIN_DEFAULT_QUEUE_DB
+    queue_log: str = ADMIN_DEFAULT_QUEUE_LOG
+    platforms: str = ADMIN_DEFAULT_PLATFORMS
+    provider: Literal["auto", "n8n", "make", "generic"] = "auto"
+    live: bool = False
+    limit: int = Field(default=50, ge=1)
+    batch_size: int = Field(default=20, ge=1)
+    rate_limit_per_second: float = Field(default=0.0, ge=0)
+    retry_base_seconds: int = Field(default=5, ge=0)
+    retry_max_seconds: int = Field(default=300, ge=0)
+
+
+class AdminRequeuePayload(BaseModel):
+    queue_db: str = ADMIN_DEFAULT_QUEUE_DB
+
+
+def _serialize_admin_job(job) -> dict[str, Any]:  # noqa: ANN001
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    return {
+        "id": job.id,
+        "platform": job.platform,
+        "status": job.status,
+        "attempts": job.attempts,
+        "max_attempts": job.max_attempts,
+        "next_attempt_at": job.next_attempt_at,
+        "updated_at": job.updated_at,
+        "last_error": job.last_error,
+        "asset_id": payload.get("asset_id", ""),
+        "target_platform": payload.get("target_platform", ""),
+        "idempotency_key": job.idempotency_key,
+    }
+
+
+def _serialize_dead_letter(job) -> dict[str, Any]:  # noqa: ANN001
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    return {
+        "id": job.id,
+        "original_job_id": job.original_job_id,
+        "platform": job.platform,
+        "attempts": job.attempts,
+        "max_attempts": job.max_attempts,
+        "failed_at": job.failed_at,
+        "last_error": job.last_error,
+        "asset_id": payload.get("asset_id", ""),
+        "idempotency_key": job.idempotency_key,
+    }
+
+
+def _admin_state(
+    *,
+    queue_db: str,
+    jobs_limit: int = 50,
+    dead_limit: int = 50,
+    status_filter: str = "",
+) -> dict[str, Any]:
+    queue = PublishQueue(Path(queue_db))
+    statuses = [status_filter] if status_filter else None
+    jobs = [_serialize_admin_job(job) for job in queue.list_jobs(limit=jobs_limit, statuses=statuses)]
+    dead_letters = [_serialize_dead_letter(job) for job in queue.list_dead_letters(limit=dead_limit)]
+    return {
+        "queue_db": queue_db,
+        "stats": queue.stats(),
+        "jobs": jobs,
+        "dead_letters": dead_letters,
+        "status_filter": status_filter,
+        "jobs_limit": jobs_limit,
+        "dead_limit": dead_limit,
+    }
+
+
+def _render_admin_html(
+    *,
+    state: dict[str, Any],
+    queue_log: str,
+    platforms: str,
+    provider: str,
+    live: bool,
+    limit: int,
+    batch_size: int,
+    rate_limit_per_second: float,
+    retry_base_seconds: int,
+    retry_max_seconds: int,
+    message: str = "",
+) -> str:
+    stats = state.get("stats", {})
+    jobs_rows = []
+    for job in state.get("jobs", []):
+        jobs_rows.append(
+            "<tr>"
+            f"<td>{job['id']}</td>"
+            f"<td>{html.escape(job['platform'])}</td>"
+            f"<td>{html.escape(job['status'])}</td>"
+            f"<td>{job['attempts']}/{job['max_attempts']}</td>"
+            f"<td>{html.escape(str(job['asset_id']))}</td>"
+            f"<td>{html.escape(str(job['next_attempt_at']))}</td>"
+            f"<td>{html.escape(str(job['updated_at']))}</td>"
+            f"<td>{html.escape(str(job['last_error'] or ''))}</td>"
+            "</tr>"
+        )
+    jobs_table = "".join(jobs_rows) or "<tr><td colspan='8'>No jobs</td></tr>"
+
+    dead_rows = []
+    for item in state.get("dead_letters", []):
+        dead_rows.append(
+            "<tr>"
+            f"<td>{item['id']}</td>"
+            f"<td>{item['original_job_id']}</td>"
+            f"<td>{html.escape(item['platform'])}</td>"
+            f"<td>{item['attempts']}/{item['max_attempts']}</td>"
+            f"<td>{html.escape(str(item['asset_id']))}</td>"
+            f"<td>{html.escape(item['failed_at'])}</td>"
+            f"<td>{html.escape(item['last_error'])}</td>"
+            "<td>"
+            f"<form method='post' action='/admin/requeue-dead-letter/{item['id']}'>"
+            f"<input type='hidden' name='queue_db' value='{html.escape(state['queue_db'])}' />"
+            f"<input type='hidden' name='queue_log' value='{html.escape(queue_log)}' />"
+            f"<input type='hidden' name='platforms' value='{html.escape(platforms)}' />"
+            f"<input type='hidden' name='provider' value='{html.escape(provider)}' />"
+            f"<input type='hidden' name='limit' value='{limit}' />"
+            f"<input type='hidden' name='batch_size' value='{batch_size}' />"
+            f"<input type='hidden' name='rate_limit_per_second' value='{rate_limit_per_second}' />"
+            f"<input type='hidden' name='retry_base_seconds' value='{retry_base_seconds}' />"
+            f"<input type='hidden' name='retry_max_seconds' value='{retry_max_seconds}' />"
+            f"<input type='hidden' name='live' value='{'on' if live else ''}' />"
+            "<button type='submit'>Requeue</button>"
+            "</form>"
+            "</td>"
+            "</tr>"
+        )
+    dead_table = "".join(dead_rows) or "<tr><td colspan='8'>No dead-letter jobs</td></tr>"
+
+    message_html = (
+        f"<div style='background:#eef7ff;border:1px solid #a7d1f7;padding:8px;margin-bottom:12px;'>"
+        f"{html.escape(message)}</div>"
+        if message
+        else ""
+    )
+
+    return f"""
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Admin Panel | SMM 2026 AI Content Engine</title>
+    <style>
+      body {{ font-family: Arial, sans-serif; margin: 24px; max-width: 1200px; }}
+      .grid {{ display:grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }}
+      .cards {{ display:grid; grid-template-columns: repeat(7, minmax(110px, 1fr)); gap: 10px; margin: 14px 0; }}
+      .card {{ border:1px solid #ddd; padding:8px; border-radius:6px; background:#fafafa; }}
+      table {{ width:100%; border-collapse: collapse; margin-top: 10px; }}
+      th, td {{ border:1px solid #ddd; padding:6px; font-size: 12px; vertical-align: top; }}
+      th {{ background:#f4f4f4; text-align:left; }}
+      input, select {{ width:100%; padding:6px; }}
+      .section {{ margin-top: 20px; }}
+      code {{ background:#f5f5f5; padding:2px 4px; }}
+    </style>
+  </head>
+  <body>
+    <h1>Admin Panel</h1>
+    <p>Queue DB: <code>{html.escape(state['queue_db'])}</code></p>
+    {message_html}
+    <form method="post" action="/admin/process-queue">
+      <div class="grid">
+        <div><label>Queue DB</label><input type="text" name="queue_db" value="{html.escape(state['queue_db'])}" /></div>
+        <div><label>Queue log</label><input type="text" name="queue_log" value="{html.escape(queue_log)}" /></div>
+        <div><label>Platforms</label><input type="text" name="platforms" value="{html.escape(platforms)}" /></div>
+        <div><label>Provider</label>
+          <select name="provider">
+            <option value="auto" {"selected" if provider=="auto" else ""}>auto</option>
+            <option value="n8n" {"selected" if provider=="n8n" else ""}>n8n</option>
+            <option value="make" {"selected" if provider=="make" else ""}>make</option>
+            <option value="generic" {"selected" if provider=="generic" else ""}>generic</option>
+          </select>
+        </div>
+        <div><label>Limit</label><input type="number" min="1" name="limit" value="{limit}" /></div>
+        <div><label>Batch size</label><input type="number" min="1" name="batch_size" value="{batch_size}" /></div>
+        <div><label>Rate limit req/sec</label><input type="number" min="0" step="0.1" name="rate_limit_per_second" value="{rate_limit_per_second}" /></div>
+        <div><label>Retry base sec</label><input type="number" min="0" name="retry_base_seconds" value="{retry_base_seconds}" /></div>
+        <div><label>Retry max sec</label><input type="number" min="0" name="retry_max_seconds" value="{retry_max_seconds}" /></div>
+        <div style="display:flex;align-items:flex-end;"><label><input type="checkbox" name="live" {"checked" if live else ""} /> live mode</label></div>
+      </div>
+      <p><button type="submit">Process queue once</button> <a href="/admin">Refresh</a></p>
+    </form>
+
+    <div class="cards">
+      <div class="card"><b>queued</b><br />{stats.get('queued', 0)}</div>
+      <div class="card"><b>processing</b><br />{stats.get('processing', 0)}</div>
+      <div class="card"><b>retry</b><br />{stats.get('retry', 0)}</div>
+      <div class="card"><b>success</b><br />{stats.get('success', 0)}</div>
+      <div class="card"><b>failed</b><br />{stats.get('failed', 0)}</div>
+      <div class="card"><b>dead_letter</b><br />{stats.get('dead_letter', 0)}</div>
+      <div class="card"><b>total</b><br />{stats.get('total', 0)}</div>
+    </div>
+
+    <div class="section">
+      <h2>Recent jobs</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Platform</th><th>Status</th><th>Attempts</th><th>Asset</th><th>Next</th><th>Updated</th><th>Error</th></tr></thead>
+        <tbody>{jobs_table}</tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      <h2>Dead-letter queue</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Original job</th><th>Platform</th><th>Attempts</th><th>Asset</th><th>Failed at</th><th>Error</th><th>Action</th></tr></thead>
+        <tbody>{dead_table}</tbody>
+      </table>
+    </div>
+  </body>
+</html>
+"""
+
+
 def _run_generation(payload: GeneratePayload) -> dict:
     context = CreatorContext(
         brand=payload.brand,
@@ -295,6 +515,32 @@ def _run_generation(payload: GeneratePayload) -> dict:
         "publish_report": publish_data,
         "queue_report": queue_report,
         "metadata": result.metadata,
+    }
+
+
+def _process_queue_admin(payload: AdminProcessPayload) -> dict[str, Any]:
+    queue = PublishQueue(Path(payload.queue_db))
+    platforms = parse_platforms(payload.platforms)
+    connectors, warnings = build_social_connectors_from_env(platforms, provider=payload.provider)
+    logger = configure_queue_logger(Path(payload.queue_log))
+    summary = process_queue_once(
+        queue=queue,
+        connectors=connectors,
+        dry_run=not payload.live,
+        limit=payload.limit,
+        batch_size=payload.batch_size,
+        rate_limit_per_second=payload.rate_limit_per_second,
+        retry_base_seconds=payload.retry_base_seconds,
+        retry_max_seconds=payload.retry_max_seconds,
+        logger=logger,
+    )
+    return {
+        "summary": summary,
+        "warnings": warnings,
+        "stats": queue.stats(),
+        "platforms": platforms,
+        "queue_db": payload.queue_db,
+        "queue_log": payload.queue_log,
     }
 
 
@@ -440,6 +686,159 @@ def generate_form(
             status_code=400,
         )
     return HTMLResponse(_render_result_html(report))
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_panel(
+    queue_db: str = Query(default=ADMIN_DEFAULT_QUEUE_DB),
+    queue_log: str = Query(default=ADMIN_DEFAULT_QUEUE_LOG),
+    platforms: str = Query(default=ADMIN_DEFAULT_PLATFORMS),
+    provider: str = Query(default="auto"),
+    live: bool = Query(default=False),
+    limit: int = Query(default=50, ge=1),
+    batch_size: int = Query(default=20, ge=1),
+    rate_limit_per_second: float = Query(default=0.0, ge=0),
+    retry_base_seconds: int = Query(default=5, ge=0),
+    retry_max_seconds: int = Query(default=300, ge=0),
+) -> HTMLResponse:
+    state = _admin_state(queue_db=queue_db)
+    return HTMLResponse(
+        _render_admin_html(
+            state=state,
+            queue_log=queue_log,
+            platforms=platforms,
+            provider=provider if provider in ("auto", "n8n", "make", "generic") else "auto",
+            live=live,
+            limit=limit,
+            batch_size=batch_size,
+            rate_limit_per_second=rate_limit_per_second,
+            retry_base_seconds=retry_base_seconds,
+            retry_max_seconds=retry_max_seconds,
+        )
+    )
+
+
+@app.post("/admin/process-queue", response_class=HTMLResponse)
+def admin_process_queue(
+    queue_db: str = Form(ADMIN_DEFAULT_QUEUE_DB),
+    queue_log: str = Form(ADMIN_DEFAULT_QUEUE_LOG),
+    platforms: str = Form(ADMIN_DEFAULT_PLATFORMS),
+    provider: str = Form("auto"),
+    live: str | None = Form(default=None),
+    limit: int = Form(50),
+    batch_size: int = Form(20),
+    rate_limit_per_second: float = Form(0),
+    retry_base_seconds: int = Form(5),
+    retry_max_seconds: int = Form(300),
+) -> HTMLResponse:
+    provider_value = provider if provider in ("auto", "n8n", "make", "generic") else "auto"
+    payload = AdminProcessPayload(
+        queue_db=queue_db,
+        queue_log=queue_log,
+        platforms=platforms,
+        provider=provider_value,
+        live=live is not None and live != "",
+        limit=max(1, int(limit)),
+        batch_size=max(1, int(batch_size)),
+        rate_limit_per_second=max(0.0, float(rate_limit_per_second)),
+        retry_base_seconds=max(0, int(retry_base_seconds)),
+        retry_max_seconds=max(0, int(retry_max_seconds)),
+    )
+    try:
+        process_result = _process_queue_admin(payload)
+        message = (
+            f"Queue processed: {process_result['summary']}. "
+            f"Warnings: {process_result['warnings']}"
+        )
+    except (ValueError, RuntimeError) as exc:
+        message = f"Queue processing error: {exc}"
+
+    state = _admin_state(queue_db=queue_db)
+    return HTMLResponse(
+        _render_admin_html(
+            state=state,
+            queue_log=queue_log,
+            platforms=platforms,
+            provider=provider_value,
+            live=payload.live,
+            limit=payload.limit,
+            batch_size=payload.batch_size,
+            rate_limit_per_second=payload.rate_limit_per_second,
+            retry_base_seconds=payload.retry_base_seconds,
+            retry_max_seconds=payload.retry_max_seconds,
+            message=message,
+        )
+    )
+
+
+@app.post("/admin/requeue-dead-letter/{dead_letter_id}", response_class=HTMLResponse)
+def admin_requeue_dead_letter(
+    dead_letter_id: int,
+    queue_db: str = Form(ADMIN_DEFAULT_QUEUE_DB),
+    queue_log: str = Form(ADMIN_DEFAULT_QUEUE_LOG),
+    platforms: str = Form(ADMIN_DEFAULT_PLATFORMS),
+    provider: str = Form("auto"),
+    live: str | None = Form(default=None),
+    limit: int = Form(50),
+    batch_size: int = Form(20),
+    rate_limit_per_second: float = Form(0),
+    retry_base_seconds: int = Form(5),
+    retry_max_seconds: int = Form(300),
+) -> HTMLResponse:
+    queue = PublishQueue(Path(queue_db))
+    ok, message = queue.requeue_dead_letter(dead_letter_id)
+    state = _admin_state(queue_db=queue_db)
+    provider_value = provider if provider in ("auto", "n8n", "make", "generic") else "auto"
+    full_message = f"{'OK' if ok else 'ERROR'}: {message}"
+    return HTMLResponse(
+        _render_admin_html(
+            state=state,
+            queue_log=queue_log,
+            platforms=platforms,
+            provider=provider_value,
+            live=live is not None and live != "",
+            limit=max(1, int(limit)),
+            batch_size=max(1, int(batch_size)),
+            rate_limit_per_second=max(0.0, float(rate_limit_per_second)),
+            retry_base_seconds=max(0, int(retry_base_seconds)),
+            retry_max_seconds=max(0, int(retry_max_seconds)),
+            message=full_message,
+        )
+    )
+
+
+@app.get("/admin/api/state")
+def admin_api_state(
+    queue_db: str = Query(default=ADMIN_DEFAULT_QUEUE_DB),
+    jobs_limit: int = Query(default=50, ge=1),
+    dead_limit: int = Query(default=50, ge=1),
+    status: str = Query(default=""),
+) -> JSONResponse:
+    state = _admin_state(queue_db=queue_db, jobs_limit=jobs_limit, dead_limit=dead_limit, status_filter=status)
+    return JSONResponse(state)
+
+
+@app.post("/admin/api/process-queue")
+def admin_api_process_queue(payload: AdminProcessPayload) -> JSONResponse:
+    try:
+        result = _process_queue_admin(payload)
+        return JSONResponse(result)
+    except (ValueError, RuntimeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.post("/admin/api/requeue-dead-letter/{dead_letter_id}")
+def admin_api_requeue_dead_letter(dead_letter_id: int, payload: AdminRequeuePayload) -> JSONResponse:
+    queue = PublishQueue(Path(payload.queue_db))
+    ok, message = queue.requeue_dead_letter(dead_letter_id)
+    return JSONResponse(
+        {
+            "ok": ok,
+            "message": message,
+            "state": _admin_state(queue_db=payload.queue_db),
+        },
+        status_code=200 if ok else 404,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
