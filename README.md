@@ -330,6 +330,30 @@ python3 -m ai_content_engine.review_worker \
 python3 -m unittest discover -s tests -p "test_*.py"
 ```
 
+## One-click smoke test (для нетехнічного запуску)
+
+Якщо хочеш швидко перевірити весь MVP одним запуском:
+
+```bash
+bash scripts/smoke_mvp.sh
+```
+
+Що робить скрипт автоматично:
+
+1. Підіймає `.venv` і встановлює залежності
+2. Проганяє unit-тести
+3. Генерує контент-план
+4. Перевіряє queue + process-once
+5. Запускає 24h review bot + auto Variant B
+6. Коротко піднімає webapp і перевіряє `/health` та `/admin`
+
+Результати складаються в:
+
+- `output/smoke_mvp/demo`
+- `output/smoke_mvp/queue`
+- `output/smoke_mvp/review_bot`
+- `output/smoke_mvp/webapp.log`
+
 ## Як це мапиться на стратегію з відео
 
 - **Long-form як основа** -> один вхідний транскрипт.
