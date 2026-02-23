@@ -85,13 +85,19 @@ require_cmd curl
 log_ok "python3 and curl are available"
 
 log_step "Preparing virtual environment and dependencies"
-if [[ ! -d ".venv" ]]; then
-  python3 -m venv .venv
+if [[ -f ".venv/bin/activate" ]]; then
+  # shellcheck disable=SC1091
+  source .venv/bin/activate
+  printf "[INFO] Using existing .venv\n"
+elif python3 -m venv .venv >/dev/null 2>&1; then
+  # shellcheck disable=SC1091
+  source .venv/bin/activate
+  printf "[INFO] Created and activated .venv\n"
+else
+  printf "[WARN] Could not create .venv (python3-venv may be missing). Continuing with system python.\n"
 fi
-# shellcheck disable=SC1091
-source .venv/bin/activate
 python3 -m pip install --upgrade pip >/dev/null
-pip install -e . >/dev/null
+python3 -m pip install -e . >/dev/null
 log_ok "Environment is ready"
 
 log_step "Loading .env configuration"
