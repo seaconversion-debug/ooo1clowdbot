@@ -338,7 +338,7 @@ class ClientPortalStore:
                 LEFT JOIN client_project_members m
                     ON m.project_id = p.id AND m.user_id = ?
                 WHERE m.user_id IS NOT NULL OR p.user_id = ?
-                ORDER BY id DESC
+                ORDER BY p.id DESC
                 LIMIT ?
                 """,
                 (user_id, user_id, user_id, limit),
