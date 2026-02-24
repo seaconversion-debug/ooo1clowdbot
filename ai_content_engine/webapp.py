@@ -866,6 +866,7 @@ def _render_client_dashboard_html(
     user: dict[str, Any],
     projects: list[dict[str, Any]],
     portfolio_summary: dict[str, Any],
+    onboarding_status: dict[str, Any],
     message: str = "",
 ) -> str:
     rows = []
@@ -901,6 +902,35 @@ def _render_client_dashboard_html(
         f"<div class='card'><b>ROI %</b><br />{float(portfolio_summary.get('roi_percent', 0.0)):.2f}</div>"
         "</div>"
     )
+    onboarding_rows = []
+    for step in onboarding_status.get("steps", []):
+        done = bool(step.get("done"))
+        onboarding_rows.append(
+            "<tr>"
+            f"<td>{'done' if done else 'todo'}</td>"
+            f"<td>{html.escape(str(step.get('title', '')))}</td>"
+            f"<td><a href='{html.escape(str(step.get('action_path', '/app/onboarding')))}'>Open</a></td>"
+            "</tr>"
+        )
+    onboarding_table = "".join(onboarding_rows) or "<tr><td colspan='3'>No onboarding steps.</td></tr>"
+    next_step = onboarding_status.get("next_step")
+    next_action_html = (
+        f"<p><a href='{html.escape(str(next_step.get('action_path', '/app/onboarding')))}'>"
+        "Continue onboarding</a></p>"
+        if isinstance(next_step, dict)
+        else "<p><b>Onboarding completed.</b></p>"
+    )
+    onboarding_summary_html = (
+        "<div style='border:1px solid #d9d9d9;border-radius:6px;padding:10px;background:#fafafa;margin:14px 0;'>"
+        "<h2 style='margin-top:0;'>Onboarding 1-2-3</h2>"
+        f"<p>Progress: <b>{int(onboarding_status.get('progress_percent', 0))}%</b> "
+        f"({int(onboarding_status.get('completed_steps', 0))}/{int(onboarding_status.get('total_steps', 3))} steps)</p>"
+        f"{next_action_html}"
+        "<p><a href='/app/onboarding'>Open onboarding wizard</a></p>"
+        "<table><thead><tr><th>Status</th><th>Step</th><th>Action</th></tr></thead>"
+        f"<tbody>{onboarding_table}</tbody></table>"
+        "</div>"
+    )
     return f"""
 <!doctype html>
 <html>
@@ -925,6 +955,7 @@ def _render_client_dashboard_html(
     <p class="muted">Signed in as: <b>{html.escape(str(user['email']))}</b></p>
     <p><a href="/">Generator</a> | <a href="/admin">Admin</a> | <a href="/app/logout">Logout</a></p>
     {message_html}
+    {onboarding_summary_html}
     <h2>Portfolio sales dashboard</h2>
     {sales_cards}
     <h2>Create project</h2>
@@ -957,6 +988,107 @@ def _render_client_dashboard_html(
 """
 
 
+def _render_client_onboarding_html(
+    *,
+    user: dict[str, Any],
+    onboarding_status: dict[str, Any],
+    message: str = "",
+) -> str:
+    message_html = (
+        "<div style='background:#eef7ff;border:1px solid #a7d1f7;padding:10px;margin-bottom:12px;'>"
+        f"{html.escape(message)}"
+        "</div>"
+        if message
+        else ""
+    )
+    progress_percent = int(onboarding_status.get("progress_percent", 0))
+    steps_rows = []
+    for step in onboarding_status.get("steps", []):
+        done = bool(step.get("done"))
+        steps_rows.append(
+            "<tr>"
+            f"<td>{'done' if done else 'todo'}</td>"
+            f"<td>{html.escape(str(step.get('title', '')))}</td>"
+            f"<td><a href='{html.escape(str(step.get('action_path', '/app/dashboard')))}'>Go</a></td>"
+            "</tr>"
+        )
+    steps_table = "".join(steps_rows) or "<tr><td colspan='3'>No steps.</td></tr>"
+
+    return f"""
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Onboarding wizard | SMM 2026 AI Content Engine</title>
+    <style>
+      body {{ font-family: Arial, sans-serif; margin: 24px; max-width: 900px; }}
+      .muted {{ color:#666; }}
+      .progress-wrap {{ border:1px solid #ddd; border-radius:6px; overflow:hidden; margin: 10px 0 18px; }}
+      .progress-bar {{ background:#4f46e5; color:#fff; padding:8px; width:{progress_percent}%; min-width: 120px; }}
+      .grid {{ display:grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }}
+      .card {{ border:1px solid #ddd; border-radius:6px; padding:12px; background:#fafafa; }}
+      table {{ width:100%; border-collapse: collapse; margin-top: 12px; }}
+      th, td {{ border:1px solid #ddd; padding:8px; font-size:13px; text-align:left; }}
+      th {{ background:#f4f4f4; }}
+      input {{ width:100%; padding:8px; margin:6px 0 12px; }}
+      button {{ padding:8px 14px; }}
+    </style>
+  </head>
+  <body>
+    <h1>Onboarding 1-2-3</h1>
+    <p class="muted">User: <b>{html.escape(str(user.get('email', '')))}</b></p>
+    <p><a href="/app/dashboard">Back to dashboard</a> | <a href="/app/logout">Logout</a></p>
+    {message_html}
+    <div class="progress-wrap">
+      <div class="progress-bar">{progress_percent}% complete</div>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <h3>Step 1</h3>
+        <p>Create first project.</p>
+        <p>Use quick-start below or dashboard form.</p>
+      </div>
+      <div class="card">
+        <h3>Step 2</h3>
+        <p>Open project workspace.</p>
+        <p>Run first generation from transcript.</p>
+      </div>
+      <div class="card">
+        <h3>Step 3</h3>
+        <p>Add first sales metrics.</p>
+        <p>Track leads, sales, and ROI.</p>
+      </div>
+    </div>
+
+    <h2>Current step status</h2>
+    <table>
+      <thead><tr><th>Status</th><th>Step</th><th>Action</th></tr></thead>
+      <tbody>{steps_table}</tbody>
+    </table>
+
+    <h2>Quick-start project</h2>
+    <form method="post" action="/app/onboarding/create-starter">
+      <div class="grid">
+        <div>
+          <label>Project name</label>
+          <input type="text" name="name" value="Starter Project" />
+        </div>
+        <div>
+          <label>Niche</label>
+          <input type="text" name="niche" value="coaching business" />
+        </div>
+        <div>
+          <label>Lead offer</label>
+          <input type="text" name="lead_offer" value="free audit call" />
+        </div>
+      </div>
+      <button type="submit">Create starter project</button>
+    </form>
+  </body>
+</html>
+"""
+
+
 def _render_client_project_html(
     *,
     user: dict[str, Any],
@@ -964,6 +1096,7 @@ def _render_client_project_html(
     members: list[dict[str, Any]],
     sales_summary: dict[str, Any],
     sales_entries: list[dict[str, Any]],
+    project_runs: list[dict[str, Any]],
     message: str = "",
 ) -> str:
     role = str(project.get("my_role", "read_only"))
@@ -997,6 +1130,18 @@ def _render_client_project_html(
             "</tr>"
         )
     sales_table = "".join(sales_rows) or "<tr><td colspan='8'>No sales metrics yet.</td></tr>"
+    run_rows = []
+    for run in project_runs:
+        run_rows.append(
+            "<tr>"
+            f"<td>{run['id']}</td>"
+            f"<td>{html.escape(run['created_at'])}</td>"
+            f"<td>{run['assets_count']}</td>"
+            f"<td>{run['active_assets_count']}</td>"
+            f"<td><code>{html.escape(run['output_json_path'])}</code></td>"
+            "</tr>"
+        )
+    runs_table = "".join(run_rows) or "<tr><td colspan='5'>No generation runs yet.</td></tr>"
 
     message_html = (
         "<div style='background:#eef7ff;border:1px solid #a7d1f7;padding:10px;margin-bottom:12px;'>"
@@ -1034,7 +1179,7 @@ def _render_client_project_html(
     if can_write:
         today = dt.datetime.now(dt.UTC).date().isoformat()
         write_block_html = f"""
-    <h2>Run generation for this project</h2>
+    <h2 id="run-generation">Run generation for this project</h2>
     <form method="post" action="/app/projects/{project['id']}/generate">
       <label>Transcript / long-form text</label>
       <textarea name="transcript" required placeholder="Paste transcript here..."></textarea>
@@ -1087,7 +1232,7 @@ def _render_client_project_html(
       <button type="submit">Generate for project</button>
     </form>
 
-    <h2>Sales metrics input</h2>
+    <h2 id="sales-input">Sales metrics input</h2>
     <form method="post" action="/app/projects/{project['id']}/sales">
       <div class="grid4">
         <div><label>Date</label><input type="date" name="period_date" value="{today}" /></div>
@@ -1180,6 +1325,14 @@ def _render_client_project_html(
     </div>
 
     <div class="section">
+      <h2>Recent generation runs</h2>
+      <table>
+        <thead><tr><th>Run ID</th><th>Created</th><th>Assets</th><th>Active assets</th><th>Output JSON</th></tr></thead>
+        <tbody>{runs_table}</tbody>
+      </table>
+    </div>
+
+    <div class="section">
       <h2>Sales metric history</h2>
       <table>
         <thead>
@@ -1210,6 +1363,7 @@ def _render_client_project_page(
     members = store.list_project_members(project_id=project_id)
     sales_summary = store.project_sales_summary(project_id=project_id)
     sales_entries = store.list_sales_metrics(project_id=project_id, limit=50)
+    project_runs = store.list_project_runs(project_id=project_id, limit=20)
     return HTMLResponse(
         _render_client_project_html(
             user=user,
@@ -1217,6 +1371,7 @@ def _render_client_project_page(
             members=members,
             sales_summary=sales_summary,
             sales_entries=sales_entries,
+            project_runs=project_runs,
             message=message,
         ),
         status_code=status_code,
@@ -1229,6 +1384,49 @@ def client_app_entry(request: Request) -> RedirectResponse:
     user = _client_user_from_request(request, store=store)
     target = "/app/dashboard" if user is not None else "/app/login"
     return RedirectResponse(url=target, status_code=303)
+
+
+@app.get("/app/onboarding", response_class=HTMLResponse)
+def client_onboarding(request: Request) -> HTMLResponse:
+    store = _client_portal_store()
+    user = _client_user_from_request(request, store=store)
+    if user is None:
+        return RedirectResponse(url="/app/login", status_code=303)
+    onboarding_status = store.onboarding_status(user_id=int(user["id"]))
+    return HTMLResponse(
+        _render_client_onboarding_html(
+            user=user,
+            onboarding_status=onboarding_status,
+        )
+    )
+
+
+@app.post("/app/onboarding/create-starter", response_class=HTMLResponse)
+def client_onboarding_create_starter(
+    request: Request,
+    name: str = Form("Starter Project"),
+    niche: str = Form("coaching business"),
+    lead_offer: str = Form("free audit call"),
+) -> HTMLResponse:
+    store = _client_portal_store()
+    user = _client_user_from_request(request, store=store)
+    if user is None:
+        return RedirectResponse(url="/app/login", status_code=303)
+    ok, message, _project_id = store.create_project(
+        user_id=int(user["id"]),
+        name=name,
+        niche=niche,
+        lead_offer=lead_offer,
+    )
+    onboarding_status = store.onboarding_status(user_id=int(user["id"]))
+    return HTMLResponse(
+        _render_client_onboarding_html(
+            user=user,
+            onboarding_status=onboarding_status,
+            message=message,
+        ),
+        status_code=200 if ok else 400,
+    )
 
 
 @app.get("/app/register", response_class=HTMLResponse)
@@ -1312,11 +1510,13 @@ def client_dashboard(request: Request) -> HTMLResponse:
         return RedirectResponse(url="/app/login", status_code=303)
     projects = store.list_accessible_projects(user_id=int(user["id"]), limit=100)
     portfolio_summary = store.portfolio_sales_summary(user_id=int(user["id"]))
+    onboarding_status = store.onboarding_status(user_id=int(user["id"]))
     return HTMLResponse(
         _render_client_dashboard_html(
             user=user,
             projects=projects,
             portfolio_summary=portfolio_summary,
+            onboarding_status=onboarding_status,
         )
     )
 
@@ -1341,11 +1541,13 @@ def client_create_project(
     )
     projects = store.list_accessible_projects(user_id=int(user["id"]), limit=100)
     portfolio_summary = store.portfolio_sales_summary(user_id=int(user["id"]))
+    onboarding_status = store.onboarding_status(user_id=int(user["id"]))
     return HTMLResponse(
         _render_client_dashboard_html(
             user=user,
             projects=projects,
             portfolio_summary=portfolio_summary,
+            onboarding_status=onboarding_status,
             message=message,
         ),
         status_code=200 if ok else 400,
@@ -1539,8 +1741,16 @@ def client_project_generate(
     try:
         report = _run_generation(payload)
         output_json = report.get("output_paths", {}).get("json", "")
+        run_id = store.record_project_run(
+            project_id=project_id,
+            user_id=int(user["id"]),
+            output_json_path=str(output_json),
+            assets_count=int(report.get("assets_count", 0)),
+            active_assets_count=int(report.get("active_assets_count", 0)),
+        )
         message = (
             "Generation done: "
+            f"run_id={run_id}, "
             f"assets={report.get('assets_count', 0)}, "
             f"active={report.get('active_assets_count', 0)}, "
             f"output={output_json}"

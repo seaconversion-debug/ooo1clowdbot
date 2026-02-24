@@ -197,6 +197,56 @@ class ClientPortalTests(unittest.TestCase):
         self.assertIn("roi=", workspace.text)
         self.assertIn("first batch", workspace.text)
 
+    def test_onboarding_progress_flow(self) -> None:
+        user = TestClient(app)
+        self._register(user, "onboarding@example.com")
+
+        start = user.get("/app/onboarding")
+        self.assertEqual(start.status_code, 200)
+        self.assertIn("0% complete", start.text)
+
+        step1 = user.post(
+            "/app/onboarding/create-starter",
+            data={
+                "name": "Starter",
+                "niche": "consulting",
+                "lead_offer": "audit",
+            },
+        )
+        self.assertEqual(step1.status_code, 200)
+        self.assertIn("33% complete", step1.text)
+
+        project_id = self._project_id_for_email("onboarding@example.com")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            user.post(
+                f"/app/projects/{project_id}/generate",
+                data={
+                    "transcript": "Podcast transcript for onboarding generation.",
+                    "provider": "heuristic",
+                    "output_dir": str(Path(temp_dir) / "generated"),
+                },
+            )
+        step2 = user.get("/app/onboarding")
+        self.assertEqual(step2.status_code, 200)
+        self.assertIn("67% complete", step2.text)
+
+        user.post(
+            f"/app/projects/{project_id}/sales",
+            data={
+                "period_date": "2026-01-05",
+                "impressions": 1200,
+                "clicks": 70,
+                "leads": 14,
+                "sales": 3,
+                "revenue": 500.0,
+                "ad_cost": 150.0,
+            },
+        )
+        completed = user.get("/app/onboarding")
+        self.assertEqual(completed.status_code, 200)
+        self.assertIn("100% complete", completed.text)
+        self.assertIn("Onboarding completed.", completed.text)
+
 
 if __name__ == "__main__":
     unittest.main()

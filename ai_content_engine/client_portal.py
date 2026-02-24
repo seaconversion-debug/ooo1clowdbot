@@ -165,6 +165,24 @@ class ClientPortalStore:
 
         CREATE INDEX IF NOT EXISTS idx_client_project_sales_project_date
         ON client_project_sales_metrics(project_id, period_date DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS client_project_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            output_json_path TEXT NOT NULL DEFAULT '',
+            assets_count INTEGER NOT NULL DEFAULT 0,
+            active_assets_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(project_id) REFERENCES client_projects(id),
+            FOREIGN KEY(user_id) REFERENCES client_users(id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_client_project_runs_project
+        ON client_project_runs(project_id, id DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_client_project_runs_user
+        ON client_project_runs(user_id, id DESC);
         """
         with self._connect() as conn:
             conn.executescript(schema)
@@ -616,6 +634,150 @@ class ClientPortalStore:
             revenue=float(row["revenue"]) if row else 0.0,
             ad_cost=float(row["ad_cost"]) if row else 0.0,
         )
+
+    def record_project_run(
+        self,
+        *,
+        project_id: int,
+        user_id: int,
+        output_json_path: str,
+        assets_count: int,
+        active_assets_count: int,
+    ) -> int:
+        now = _iso(_utc_now())
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO client_project_runs (
+                    project_id, user_id, output_json_path, assets_count, active_assets_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project_id,
+                    user_id,
+                    output_json_path.strip(),
+                    max(0, int(assets_count)),
+                    max(0, int(active_assets_count)),
+                    now,
+                ),
+            )
+        return int(cursor.lastrowid)
+
+    def list_project_runs(self, *, project_id: int, limit: int = 20) -> list[dict[str, Any]]:
+        if limit < 1:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, project_id, user_id, output_json_path, assets_count, active_assets_count, created_at
+                FROM client_project_runs
+                WHERE project_id=?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (project_id, limit),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "project_id": int(row["project_id"]),
+                "user_id": int(row["user_id"]),
+                "output_json_path": str(row["output_json_path"]),
+                "assets_count": int(row["assets_count"]),
+                "active_assets_count": int(row["active_assets_count"]),
+                "created_at": str(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    @staticmethod
+    def _count_rows_for_projects(
+        *,
+        conn: sqlite3.Connection,
+        table_name: str,
+        project_ids: list[int],
+    ) -> int:
+        if not project_ids:
+            return 0
+        placeholders = ",".join("?" for _ in project_ids)
+        row = conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM {table_name} WHERE project_id IN ({placeholders})",
+            tuple(project_ids),
+        ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def onboarding_status(self, *, user_id: int) -> dict[str, Any]:
+        projects = self.list_accessible_projects(user_id=user_id, limit=1000)
+        project_ids = [int(project["id"]) for project in projects]
+        first_project_id = int(project_ids[0]) if project_ids else None
+
+        with self._connect() as conn:
+            runs_count = self._count_rows_for_projects(
+                conn=conn,
+                table_name="client_project_runs",
+                project_ids=project_ids,
+            )
+            sales_entries_count = self._count_rows_for_projects(
+                conn=conn,
+                table_name="client_project_sales_metrics",
+                project_ids=project_ids,
+            )
+
+        step_create_project_done = len(project_ids) > 0
+        step_first_generation_done = runs_count > 0
+        step_first_sales_done = sales_entries_count > 0
+        completed_steps = sum(
+            int(value)
+            for value in (
+                step_create_project_done,
+                step_first_generation_done,
+                step_first_sales_done,
+            )
+        )
+        progress_percent = int(round((completed_steps / 3) * 100))
+
+        steps = [
+            {
+                "id": "create_project",
+                "title": "Create your first project",
+                "done": step_create_project_done,
+                "action_path": "/app/onboarding",
+            },
+            {
+                "id": "first_generation",
+                "title": "Run first generation from project workspace",
+                "done": step_first_generation_done,
+                "action_path": (
+                    f"/app/projects/{first_project_id}#run-generation"
+                    if first_project_id is not None
+                    else "/app/onboarding"
+                ),
+            },
+            {
+                "id": "first_sales",
+                "title": "Add first sales metrics",
+                "done": step_first_sales_done,
+                "action_path": (
+                    f"/app/projects/{first_project_id}#sales-input"
+                    if first_project_id is not None
+                    else "/app/onboarding"
+                ),
+            },
+        ]
+
+        next_step = next((step for step in steps if not step["done"]), None)
+        return {
+            "progress_percent": progress_percent,
+            "completed_steps": completed_steps,
+            "total_steps": len(steps),
+            "steps": steps,
+            "first_project_id": first_project_id,
+            "project_count": len(project_ids),
+            "runs_count": runs_count,
+            "sales_entries_count": sales_entries_count,
+            "is_completed": completed_steps == len(steps),
+            "next_step": next_step,
+        }
 
     def portfolio_sales_summary(self, *, user_id: int) -> dict[str, float]:
         projects = self.list_accessible_projects(user_id=user_id, limit=1000)

@@ -110,6 +110,8 @@ python3 -m ai_content_engine.webapp --host 0.0.0.0 --port 8000
 - запуск генерації прямо з workspace: `POST /app/projects/{project_id}/generate`
 - sales metrics input: `POST /app/projects/{project_id}/sales`
 - roles management (owner): `POST /app/projects/{project_id}/members`
+- onboarding wizard 1-2-3: `GET /app/onboarding`
+- quick-start проект в onboarding: `POST /app/onboarding/create-starter`
 
 Ролі доступу:
 
@@ -136,6 +138,7 @@ CLIENT_PORTAL_DB=output/client_portal.db
 - **Portfolio Sales Dashboard** (сумарні leads/sales/revenue/profit/ROI по доступних проєктах)
 - **Project Sales Dashboard** (CTR, click->lead, lead->sale, CPL, CPA, ROAS, ROI)
 - **One-project generation flow** (контент запускається в контексті конкретного клієнтського проєкту)
+- **Onboarding 1-2-3** (create project -> first generation -> first sales metric, з прогресом)
 
 ## Адмін-панель MVP
 
