@@ -97,6 +97,30 @@ python3 -m ai_content_engine.webapp --host 0.0.0.0 --port 8000
 - `http://localhost:8000/health` - healthcheck.
 - `POST /api/generate` - JSON API.
 
+## Клієнтський кабінет (пункт 2 для product-ready MVP)
+
+Додано базовий "client cabinet", щоб проект можна було давати кінцевому клієнту, а не тільки адмінці:
+
+- реєстрація: `GET/POST /app/register`
+- логін: `GET/POST /app/login`
+- dashboard: `GET /app/dashboard`
+- logout: `GET /app/logout`
+- створення проєкту: `POST /app/projects`
+
+Відкрий у браузері:
+
+- `http://localhost:8000/app`
+
+За замовчуванням дані кабінету зберігаються в SQLite:
+
+- `output/client_portal.db`
+
+Шлях можна змінити через `.env`:
+
+```bash
+CLIENT_PORTAL_DB=output/client_portal.db
+```
+
 ## Адмін-панель MVP
 
 Після запуску webapp відкрий:

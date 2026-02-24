@@ -3,15 +3,21 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import html
+import os
 from pathlib import Path
 from typing import Any, Literal
 
 import uvicorn
-from fastapi import Depends, FastAPI, Form, Query
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import Depends, FastAPI, Form, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from .admin_auth import require_admin_auth
+from .client_portal import (
+    DEFAULT_CLIENT_PORTAL_DB,
+    ClientPortalStore,
+    resolve_client_portal_db_path,
+)
 from .io import write_outputs
 from .models import CreatorContext
 from .providers import build_engine
@@ -24,6 +30,7 @@ app = FastAPI(title="SMM 2026 AI Content Engine", version="0.3.0")
 ADMIN_DEFAULT_QUEUE_DB = "output/publish_queue.db"
 ADMIN_DEFAULT_QUEUE_LOG = "output/publish_queue.log"
 ADMIN_DEFAULT_PLATFORMS = "instagram,tiktok,linkedin,x"
+CLIENT_SESSION_COOKIE = "client_session_token"
 
 
 HOME_HTML = """
@@ -46,6 +53,10 @@ HOME_HTML = """
     <h1>SMM 2026 AI Content Engine</h1>
     <p class="muted">
       Генерація мультиплатформного контент-плану з long-form тексту + опціональний автопостинг та social queue.
+    </p>
+    <p>
+      <a href="/app">Open client cabinet</a> |
+      <a href="/admin">Admin panel</a>
     </p>
     <form method="post" action="/generate">
       <label>Transcript / long-form текст</label>
@@ -755,6 +766,295 @@ def _render_result_html(report: dict) -> str:
   </body>
 </html>
 """
+
+
+def _client_portal_store() -> ClientPortalStore:
+    db_path_raw = os.getenv("CLIENT_PORTAL_DB", DEFAULT_CLIENT_PORTAL_DB)
+    return ClientPortalStore(resolve_client_portal_db_path(db_path_raw))
+
+
+def _client_user_from_request(
+    request: Request,
+    *,
+    store: ClientPortalStore,
+) -> dict[str, Any] | None:
+    session_token = request.cookies.get(CLIENT_SESSION_COOKIE, "").strip()
+    return store.get_user_by_session(session_token)
+
+
+def _set_client_session_cookie(response: Response, *, token: str) -> None:
+    response.set_cookie(
+        key=CLIENT_SESSION_COOKIE,
+        value=token,
+        max_age=60 * 60 * 24 * 30,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def _clear_client_session_cookie(response: Response) -> None:
+    response.delete_cookie(CLIENT_SESSION_COOKIE)
+
+
+def _render_client_auth_html(
+    *,
+    mode: Literal["login", "register"],
+    message: str = "",
+    email: str = "",
+) -> str:
+    title = "Client login" if mode == "login" else "Client registration"
+    subtitle = (
+        "Sign in to your client cabinet."
+        if mode == "login"
+        else "Create your account to manage projects."
+    )
+    submit_label = "Sign in" if mode == "login" else "Create account"
+    switch_link = (
+        "<p>No account yet? <a href='/app/register'>Create account</a></p>"
+        if mode == "login"
+        else "<p>Already have account? <a href='/app/login'>Sign in</a></p>"
+    )
+    confirm_password_field = (
+        "<label>Confirm password</label>"
+        "<input type='password' name='confirm_password' required minlength='8' />"
+        if mode == "register"
+        else ""
+    )
+    message_html = (
+        "<div style='background:#fff7e6;border:1px solid #ffd591;padding:10px;margin-bottom:12px;'>"
+        f"{html.escape(message)}"
+        "</div>"
+        if message
+        else ""
+    )
+    action = "/app/login" if mode == "login" else "/app/register"
+    return f"""
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>{html.escape(title)} | SMM 2026 AI Content Engine</title>
+    <style>
+      body {{ font-family: Arial, sans-serif; margin: 24px; max-width: 560px; }}
+      input {{ width:100%; padding:8px; margin:6px 0 12px; }}
+      button {{ padding:8px 14px; }}
+      .muted {{ color:#666; }}
+    </style>
+  </head>
+  <body>
+    <h1>{html.escape(title)}</h1>
+    <p class="muted">{html.escape(subtitle)}</p>
+    {message_html}
+    <form method="post" action="{action}">
+      <label>Email</label>
+      <input type="email" name="email" value="{html.escape(email)}" required />
+      <label>Password</label>
+      <input type="password" name="password" required minlength="8" />
+      {confirm_password_field}
+      <button type="submit">{html.escape(submit_label)}</button>
+    </form>
+    {switch_link}
+    <p><a href="/">Back to generator</a></p>
+  </body>
+</html>
+"""
+
+
+def _render_client_dashboard_html(
+    *,
+    user: dict[str, Any],
+    projects: list[dict[str, Any]],
+    message: str = "",
+) -> str:
+    rows = []
+    for project in projects:
+        rows.append(
+            "<tr>"
+            f"<td>{project['id']}</td>"
+            f"<td>{html.escape(project['name'])}</td>"
+            f"<td>{html.escape(project['niche'])}</td>"
+            f"<td>{html.escape(project['lead_offer'])}</td>"
+            f"<td>{html.escape(project['updated_at'])}</td>"
+            "</tr>"
+        )
+    projects_table = "".join(rows) or "<tr><td colspan='5'>No projects yet.</td></tr>"
+    message_html = (
+        "<div style='background:#eef7ff;border:1px solid #a7d1f7;padding:10px;margin-bottom:12px;'>"
+        f"{html.escape(message)}"
+        "</div>"
+        if message
+        else ""
+    )
+    return f"""
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Client cabinet | SMM 2026 AI Content Engine</title>
+    <style>
+      body {{ font-family: Arial, sans-serif; margin: 24px; max-width: 980px; }}
+      .grid {{ display:grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }}
+      input {{ width:100%; padding:8px; margin:6px 0 12px; }}
+      table {{ width:100%; border-collapse: collapse; margin-top: 12px; }}
+      th, td {{ border:1px solid #ddd; padding:8px; font-size:13px; text-align:left; }}
+      th {{ background:#f4f4f4; }}
+      .muted {{ color:#666; }}
+      button {{ padding:8px 14px; }}
+    </style>
+  </head>
+  <body>
+    <h1>Client cabinet</h1>
+    <p class="muted">Signed in as: <b>{html.escape(str(user['email']))}</b></p>
+    <p><a href="/">Generator</a> | <a href="/admin">Admin</a> | <a href="/app/logout">Logout</a></p>
+    {message_html}
+    <h2>Create project</h2>
+    <form method="post" action="/app/projects">
+      <div class="grid">
+        <div>
+          <label>Project name</label>
+          <input type="text" name="name" required minlength="2" />
+        </div>
+        <div>
+          <label>Niche</label>
+          <input type="text" name="niche" placeholder="e.g. dental clinics" />
+        </div>
+        <div>
+          <label>Lead offer</label>
+          <input type="text" name="lead_offer" placeholder="e.g. free audit call" />
+        </div>
+      </div>
+      <button type="submit">Create project</button>
+    </form>
+    <h2>Your projects</h2>
+    <table>
+      <thead>
+        <tr><th>ID</th><th>Name</th><th>Niche</th><th>Lead offer</th><th>Updated</th></tr>
+      </thead>
+      <tbody>{projects_table}</tbody>
+    </table>
+  </body>
+</html>
+"""
+
+
+@app.get("/app")
+def client_app_entry(request: Request) -> RedirectResponse:
+    store = _client_portal_store()
+    user = _client_user_from_request(request, store=store)
+    target = "/app/dashboard" if user is not None else "/app/login"
+    return RedirectResponse(url=target, status_code=303)
+
+
+@app.get("/app/register", response_class=HTMLResponse)
+def client_register_page() -> HTMLResponse:
+    return HTMLResponse(_render_client_auth_html(mode="register"))
+
+
+@app.post("/app/register", response_class=HTMLResponse)
+def client_register_submit(
+    email: str = Form(...),
+    password: str = Form(...),
+    confirm_password: str = Form(...),
+) -> HTMLResponse:
+    if password != confirm_password:
+        return HTMLResponse(
+            _render_client_auth_html(
+                mode="register",
+                message="Passwords do not match.",
+                email=email,
+            ),
+            status_code=400,
+        )
+    store = _client_portal_store()
+    ok, message, user_id = store.create_user(email=email, password=password)
+    if not ok or user_id is None:
+        return HTMLResponse(
+            _render_client_auth_html(mode="register", message=message, email=email),
+            status_code=400,
+        )
+
+    session_token = store.create_session(user_id=user_id)
+    response = RedirectResponse(url="/app/dashboard", status_code=303)
+    _set_client_session_cookie(response, token=session_token)
+    return response
+
+
+@app.get("/app/login", response_class=HTMLResponse)
+def client_login_page() -> HTMLResponse:
+    return HTMLResponse(_render_client_auth_html(mode="login"))
+
+
+@app.post("/app/login", response_class=HTMLResponse)
+def client_login_submit(
+    email: str = Form(...),
+    password: str = Form(...),
+) -> HTMLResponse:
+    store = _client_portal_store()
+    user = store.authenticate_user(email=email, password=password)
+    if user is None:
+        return HTMLResponse(
+            _render_client_auth_html(
+                mode="login",
+                message="Invalid email or password.",
+                email=email,
+            ),
+            status_code=401,
+        )
+
+    session_token = store.create_session(user_id=int(user["id"]))
+    response = RedirectResponse(url="/app/dashboard", status_code=303)
+    _set_client_session_cookie(response, token=session_token)
+    return response
+
+
+@app.get("/app/logout")
+def client_logout(request: Request) -> RedirectResponse:
+    store = _client_portal_store()
+    session_token = request.cookies.get(CLIENT_SESSION_COOKIE, "").strip()
+    if session_token:
+        store.invalidate_session(session_token)
+    response = RedirectResponse(url="/app/login", status_code=303)
+    _clear_client_session_cookie(response)
+    return response
+
+
+@app.get("/app/dashboard", response_class=HTMLResponse)
+def client_dashboard(request: Request) -> HTMLResponse:
+    store = _client_portal_store()
+    user = _client_user_from_request(request, store=store)
+    if user is None:
+        return RedirectResponse(url="/app/login", status_code=303)
+    projects = store.list_projects(user_id=int(user["id"]), limit=100)
+    return HTMLResponse(_render_client_dashboard_html(user=user, projects=projects))
+
+
+@app.post("/app/projects", response_class=HTMLResponse)
+def client_create_project(
+    request: Request,
+    name: str = Form(...),
+    niche: str = Form(""),
+    lead_offer: str = Form(""),
+) -> HTMLResponse:
+    store = _client_portal_store()
+    user = _client_user_from_request(request, store=store)
+    if user is None:
+        return RedirectResponse(url="/app/login", status_code=303)
+
+    ok, message, _project_id = store.create_project(
+        user_id=int(user["id"]),
+        name=name,
+        niche=niche,
+        lead_offer=lead_offer,
+    )
+    projects = store.list_projects(user_id=int(user["id"]), limit=100)
+    return HTMLResponse(
+        _render_client_dashboard_html(
+            user=user,
+            projects=projects,
+            message=message,
+        ),
+        status_code=200 if ok else 400,
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
