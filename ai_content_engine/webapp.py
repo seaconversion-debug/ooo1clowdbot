@@ -1013,6 +1013,11 @@ def _render_client_onboarding_html(
             "</tr>"
         )
     steps_table = "".join(steps_rows) or "<tr><td colspan='3'>No steps.</td></tr>"
+    completion_html = (
+        "<p><b>Onboarding completed.</b> You can scale content and track ROI from your workspace.</p>"
+        if bool(onboarding_status.get("is_completed"))
+        else "<p><b>Onboarding in progress.</b> Complete all 3 steps to unlock full flow.</p>"
+    )
 
     return f"""
 <!doctype html>
@@ -1042,6 +1047,7 @@ def _render_client_onboarding_html(
     <div class="progress-wrap">
       <div class="progress-bar">{progress_percent}% complete</div>
     </div>
+    {completion_html}
     <div class="grid">
       <div class="card">
         <h3>Step 1</h3>
