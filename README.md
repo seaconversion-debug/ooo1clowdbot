@@ -106,6 +106,16 @@ python3 -m ai_content_engine.webapp --host 0.0.0.0 --port 8000
 - dashboard: `GET /app/dashboard`
 - logout: `GET /app/logout`
 - створення проєкту: `POST /app/projects`
+- workspace проєкту: `GET /app/projects/{project_id}`
+- запуск генерації прямо з workspace: `POST /app/projects/{project_id}/generate`
+- sales metrics input: `POST /app/projects/{project_id}/sales`
+- roles management (owner): `POST /app/projects/{project_id}/members`
+
+Ролі доступу:
+
+- `owner` — повний доступ, може призначати ролі
+- `manager` — може запускати генерацію і вносити sales-метрики
+- `read_only` — лише перегляд dashboard/workspace
 
 Відкрий у браузері:
 
@@ -120,6 +130,12 @@ python3 -m ai_content_engine.webapp --host 0.0.0.0 --port 8000
 ```bash
 CLIENT_PORTAL_DB=output/client_portal.db
 ```
+
+Що є в dashboard/workspace:
+
+- **Portfolio Sales Dashboard** (сумарні leads/sales/revenue/profit/ROI по доступних проєктах)
+- **Project Sales Dashboard** (CTR, click->lead, lead->sale, CPL, CPA, ROAS, ROI)
+- **One-project generation flow** (контент запускається в контексті конкретного клієнтського проєкту)
 
 ## Адмін-панель MVP
 

@@ -16,6 +16,7 @@ from .admin_auth import require_admin_auth
 from .client_portal import (
     DEFAULT_CLIENT_PORTAL_DB,
     ClientPortalStore,
+    can_write_project,
     resolve_client_portal_db_path,
 )
 from .io import write_outputs
@@ -864,26 +865,41 @@ def _render_client_dashboard_html(
     *,
     user: dict[str, Any],
     projects: list[dict[str, Any]],
+    portfolio_summary: dict[str, Any],
     message: str = "",
 ) -> str:
     rows = []
     for project in projects:
+        role = str(project.get("my_role", "read_only"))
         rows.append(
             "<tr>"
             f"<td>{project['id']}</td>"
             f"<td>{html.escape(project['name'])}</td>"
+            f"<td>{html.escape(role)}</td>"
             f"<td>{html.escape(project['niche'])}</td>"
             f"<td>{html.escape(project['lead_offer'])}</td>"
             f"<td>{html.escape(project['updated_at'])}</td>"
+            f"<td><a href='/app/projects/{project['id']}'>Open</a></td>"
             "</tr>"
         )
-    projects_table = "".join(rows) or "<tr><td colspan='5'>No projects yet.</td></tr>"
+    projects_table = "".join(rows) or "<tr><td colspan='7'>No projects yet.</td></tr>"
     message_html = (
         "<div style='background:#eef7ff;border:1px solid #a7d1f7;padding:10px;margin-bottom:12px;'>"
         f"{html.escape(message)}"
         "</div>"
         if message
         else ""
+    )
+    sales_cards = (
+        "<div class='cards'>"
+        f"<div class='card'><b>Projects</b><br />{int(portfolio_summary.get('projects_count', 0))}</div>"
+        f"<div class='card'><b>Leads</b><br />{int(portfolio_summary.get('leads', 0))}</div>"
+        f"<div class='card'><b>Sales</b><br />{int(portfolio_summary.get('sales', 0))}</div>"
+        f"<div class='card'><b>Revenue</b><br />${float(portfolio_summary.get('revenue', 0.0)):.2f}</div>"
+        f"<div class='card'><b>Ad cost</b><br />${float(portfolio_summary.get('ad_cost', 0.0)):.2f}</div>"
+        f"<div class='card'><b>Profit</b><br />${float(portfolio_summary.get('profit', 0.0)):.2f}</div>"
+        f"<div class='card'><b>ROI %</b><br />{float(portfolio_summary.get('roi_percent', 0.0)):.2f}</div>"
+        "</div>"
     )
     return f"""
 <!doctype html>
@@ -900,6 +916,8 @@ def _render_client_dashboard_html(
       th {{ background:#f4f4f4; }}
       .muted {{ color:#666; }}
       button {{ padding:8px 14px; }}
+      .cards {{ display:grid; grid-template-columns: repeat(7, minmax(110px, 1fr)); gap: 10px; margin: 14px 0; }}
+      .card {{ border:1px solid #ddd; padding:8px; border-radius:6px; background:#fafafa; }}
     </style>
   </head>
   <body>
@@ -907,6 +925,8 @@ def _render_client_dashboard_html(
     <p class="muted">Signed in as: <b>{html.escape(str(user['email']))}</b></p>
     <p><a href="/">Generator</a> | <a href="/admin">Admin</a> | <a href="/app/logout">Logout</a></p>
     {message_html}
+    <h2>Portfolio sales dashboard</h2>
+    {sales_cards}
     <h2>Create project</h2>
     <form method="post" action="/app/projects">
       <div class="grid">
@@ -928,13 +948,279 @@ def _render_client_dashboard_html(
     <h2>Your projects</h2>
     <table>
       <thead>
-        <tr><th>ID</th><th>Name</th><th>Niche</th><th>Lead offer</th><th>Updated</th></tr>
+        <tr><th>ID</th><th>Name</th><th>My role</th><th>Niche</th><th>Lead offer</th><th>Updated</th><th>Workspace</th></tr>
       </thead>
       <tbody>{projects_table}</tbody>
     </table>
   </body>
 </html>
 """
+
+
+def _render_client_project_html(
+    *,
+    user: dict[str, Any],
+    project: dict[str, Any],
+    members: list[dict[str, Any]],
+    sales_summary: dict[str, Any],
+    sales_entries: list[dict[str, Any]],
+    message: str = "",
+) -> str:
+    role = str(project.get("my_role", "read_only"))
+    can_write = can_write_project(role)
+    can_manage_members = role == "owner"
+
+    members_rows = []
+    for member in members:
+        members_rows.append(
+            "<tr>"
+            f"<td>{member['user_id']}</td>"
+            f"<td>{html.escape(member['email'])}</td>"
+            f"<td>{html.escape(member['role'])}</td>"
+            f"<td>{html.escape(member['created_at'])}</td>"
+            "</tr>"
+        )
+    members_table = "".join(members_rows) or "<tr><td colspan='4'>No members yet.</td></tr>"
+
+    sales_rows = []
+    for row in sales_entries:
+        sales_rows.append(
+            "<tr>"
+            f"<td>{html.escape(row['period_date'])}</td>"
+            f"<td>{row['impressions']}</td>"
+            f"<td>{row['clicks']}</td>"
+            f"<td>{row['leads']}</td>"
+            f"<td>{row['sales']}</td>"
+            f"<td>${float(row['revenue']):.2f}</td>"
+            f"<td>${float(row['ad_cost']):.2f}</td>"
+            f"<td>{html.escape(row['notes'])}</td>"
+            "</tr>"
+        )
+    sales_table = "".join(sales_rows) or "<tr><td colspan='8'>No sales metrics yet.</td></tr>"
+
+    message_html = (
+        "<div style='background:#eef7ff;border:1px solid #a7d1f7;padding:10px;margin-bottom:12px;'>"
+        f"{html.escape(message)}"
+        "</div>"
+        if message
+        else ""
+    )
+
+    member_form_html = (
+        """
+    <h2>Team roles (owner only)</h2>
+    <form method="post" action="/app/projects/{project_id}/members">
+      <div class="grid2">
+        <div>
+          <label>Member email</label>
+          <input type="email" name="member_email" required />
+        </div>
+        <div>
+          <label>Role</label>
+          <select name="role">
+            <option value="manager">manager</option>
+            <option value="read_only">read_only</option>
+          </select>
+        </div>
+      </div>
+      <button type="submit">Add/update member role</button>
+    </form>
+""".replace("{project_id}", str(project["id"]))
+        if can_manage_members
+        else "<p class='muted'>Only owner can assign roles.</p>"
+    )
+
+    write_block_html = ""
+    if can_write:
+        today = dt.datetime.now(dt.UTC).date().isoformat()
+        write_block_html = f"""
+    <h2>Run generation for this project</h2>
+    <form method="post" action="/app/projects/{project['id']}/generate">
+      <label>Transcript / long-form text</label>
+      <textarea name="transcript" required placeholder="Paste transcript here..."></textarea>
+      <div class="grid3">
+        <div>
+          <label>Provider</label>
+          <select name="provider">
+            <option value="heuristic">heuristic</option>
+            <option value="openai">openai</option>
+          </select>
+        </div>
+        <div>
+          <label>Model</label>
+          <input type="text" name="model" value="gpt-4o-mini" />
+        </div>
+        <div>
+          <label>Days</label>
+          <input type="number" min="1" name="days" value="14" />
+        </div>
+      </div>
+      <div class="grid3">
+        <div>
+          <label>Top-K assets (0 = all)</label>
+          <input type="number" min="0" name="top_k_assets" value="0" />
+        </div>
+        <div>
+          <label>Score threshold</label>
+          <input type="number" min="0" step="0.1" name="score_threshold" value="0" />
+        </div>
+        <div>
+          <label>Queue platforms</label>
+          <input type="text" name="queue_platforms" placeholder="instagram,tiktok,linkedin,x" />
+        </div>
+      </div>
+      <div class="grid3">
+        <div>
+          <label>Tone</label>
+          <input type="text" name="tone" value="direct and strategic" />
+        </div>
+        <div>
+          <label>Pipeline profile path</label>
+          <input type="text" name="pipeline_profile" value="pipeline_profile.yaml" />
+        </div>
+        <div>
+          <label>Output dir override (optional)</label>
+          <input type="text" name="output_dir" value="" />
+        </div>
+      </div>
+      <label><input type="checkbox" name="queue_process_once" /> Process queue once now</label>
+      <button type="submit">Generate for project</button>
+    </form>
+
+    <h2>Sales metrics input</h2>
+    <form method="post" action="/app/projects/{project['id']}/sales">
+      <div class="grid4">
+        <div><label>Date</label><input type="date" name="period_date" value="{today}" /></div>
+        <div><label>Impressions</label><input type="number" min="0" name="impressions" value="0" /></div>
+        <div><label>Clicks</label><input type="number" min="0" name="clicks" value="0" /></div>
+        <div><label>Leads</label><input type="number" min="0" name="leads" value="0" /></div>
+        <div><label>Sales</label><input type="number" min="0" name="sales" value="0" /></div>
+        <div><label>Revenue</label><input type="number" min="0" step="0.01" name="revenue" value="0" /></div>
+        <div><label>Ad cost</label><input type="number" min="0" step="0.01" name="ad_cost" value="0" /></div>
+        <div><label>Notes</label><input type="text" name="notes" value="" /></div>
+      </div>
+      <button type="submit">Save sales metrics</button>
+    </form>
+"""
+    else:
+        write_block_html = "<p class='muted'>Your role is read_only. Ask owner to upgrade access for edits.</p>"
+
+    return f"""
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Project workspace | SMM 2026 AI Content Engine</title>
+    <style>
+      body {{ font-family: Arial, sans-serif; margin: 24px; max-width: 1200px; }}
+      .muted {{ color:#666; }}
+      .grid2 {{ display:grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
+      .grid3 {{ display:grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }}
+      .grid4 {{ display:grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }}
+      input, select, textarea {{ width:100%; padding:8px; margin:6px 0 12px; }}
+      textarea {{ min-height: 140px; }}
+      table {{ width:100%; border-collapse: collapse; margin-top: 10px; }}
+      th, td {{ border:1px solid #ddd; padding:8px; font-size:13px; text-align:left; vertical-align: top; }}
+      th {{ background:#f4f4f4; }}
+      button {{ padding:8px 14px; }}
+      .cards {{ display:grid; grid-template-columns: repeat(7, minmax(110px, 1fr)); gap: 10px; margin: 14px 0; }}
+      .card {{ border:1px solid #ddd; padding:8px; border-radius:6px; background:#fafafa; }}
+      .section {{ margin-top: 20px; }}
+    </style>
+  </head>
+  <body>
+    <h1>Project workspace: {html.escape(project['name'])}</h1>
+    <p class="muted">
+      Signed in as <b>{html.escape(str(user['email']))}</b> |
+      role in this project: <b>{html.escape(role)}</b>
+    </p>
+    <p><a href="/app/dashboard">Back to dashboard</a> | <a href="/app/logout">Logout</a></p>
+    {message_html}
+
+    <div class="section">
+      <h2>Project summary</h2>
+      <p><b>Niche:</b> {html.escape(project['niche']) or '-'}</p>
+      <p><b>Lead offer:</b> {html.escape(project['lead_offer']) or '-'}</p>
+      <p><b>Updated:</b> {html.escape(project['updated_at'])}</p>
+    </div>
+
+    <div class="section">
+      <h2>Sales dashboard</h2>
+      <div class="cards">
+        <div class="card"><b>Impressions</b><br />{int(sales_summary.get('impressions', 0))}</div>
+        <div class="card"><b>Clicks</b><br />{int(sales_summary.get('clicks', 0))}</div>
+        <div class="card"><b>Leads</b><br />{int(sales_summary.get('leads', 0))}</div>
+        <div class="card"><b>Sales</b><br />{int(sales_summary.get('sales', 0))}</div>
+        <div class="card"><b>Revenue</b><br />${float(sales_summary.get('revenue', 0.0)):.2f}</div>
+        <div class="card"><b>Ad cost</b><br />${float(sales_summary.get('ad_cost', 0.0)):.2f}</div>
+        <div class="card"><b>Profit</b><br />${float(sales_summary.get('profit', 0.0)):.2f}</div>
+      </div>
+      <p class="muted">
+        ctr={float(sales_summary.get('ctr', 0.0)):.4f},
+        click_to_lead={float(sales_summary.get('click_to_lead', 0.0)):.4f},
+        lead_to_sale={float(sales_summary.get('lead_to_sale', 0.0)):.4f},
+        cpl=${float(sales_summary.get('cpl', 0.0)):.2f},
+        cpa=${float(sales_summary.get('cpa', 0.0)):.2f},
+        roas={float(sales_summary.get('roas', 0.0)):.4f},
+        roi={float(sales_summary.get('roi_percent', 0.0)):.2f}%
+      </p>
+    </div>
+
+    <div class="section">
+      <h2>Project members</h2>
+      {member_form_html}
+      <table>
+        <thead><tr><th>User ID</th><th>Email</th><th>Role</th><th>Added</th></tr></thead>
+        <tbody>{members_table}</tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      {write_block_html}
+    </div>
+
+    <div class="section">
+      <h2>Sales metric history</h2>
+      <table>
+        <thead>
+          <tr><th>Date</th><th>Impressions</th><th>Clicks</th><th>Leads</th><th>Sales</th><th>Revenue</th><th>Ad cost</th><th>Notes</th></tr>
+        </thead>
+        <tbody>{sales_table}</tbody>
+      </table>
+    </div>
+  </body>
+</html>
+"""
+
+
+def _render_client_project_page(
+    *,
+    store: ClientPortalStore,
+    user: dict[str, Any],
+    project_id: int,
+    message: str = "",
+    status_code: int = 200,
+) -> HTMLResponse:
+    project = store.get_project_for_user(user_id=int(user["id"]), project_id=project_id)
+    if project is None:
+        return HTMLResponse(
+            "<html><body><h2>Project not found</h2><p><a href='/app/dashboard'>Back</a></p></body></html>",
+            status_code=404,
+        )
+    members = store.list_project_members(project_id=project_id)
+    sales_summary = store.project_sales_summary(project_id=project_id)
+    sales_entries = store.list_sales_metrics(project_id=project_id, limit=50)
+    return HTMLResponse(
+        _render_client_project_html(
+            user=user,
+            project=project,
+            members=members,
+            sales_summary=sales_summary,
+            sales_entries=sales_entries,
+            message=message,
+        ),
+        status_code=status_code,
+    )
 
 
 @app.get("/app")
@@ -1024,8 +1310,15 @@ def client_dashboard(request: Request) -> HTMLResponse:
     user = _client_user_from_request(request, store=store)
     if user is None:
         return RedirectResponse(url="/app/login", status_code=303)
-    projects = store.list_projects(user_id=int(user["id"]), limit=100)
-    return HTMLResponse(_render_client_dashboard_html(user=user, projects=projects))
+    projects = store.list_accessible_projects(user_id=int(user["id"]), limit=100)
+    portfolio_summary = store.portfolio_sales_summary(user_id=int(user["id"]))
+    return HTMLResponse(
+        _render_client_dashboard_html(
+            user=user,
+            projects=projects,
+            portfolio_summary=portfolio_summary,
+        )
+    )
 
 
 @app.post("/app/projects", response_class=HTMLResponse)
@@ -1046,14 +1339,223 @@ def client_create_project(
         niche=niche,
         lead_offer=lead_offer,
     )
-    projects = store.list_projects(user_id=int(user["id"]), limit=100)
+    projects = store.list_accessible_projects(user_id=int(user["id"]), limit=100)
+    portfolio_summary = store.portfolio_sales_summary(user_id=int(user["id"]))
     return HTMLResponse(
         _render_client_dashboard_html(
             user=user,
             projects=projects,
+            portfolio_summary=portfolio_summary,
             message=message,
         ),
         status_code=200 if ok else 400,
+    )
+
+
+@app.get("/app/projects/{project_id}", response_class=HTMLResponse)
+def client_project_workspace(
+    request: Request,
+    project_id: int,
+) -> HTMLResponse:
+    store = _client_portal_store()
+    user = _client_user_from_request(request, store=store)
+    if user is None:
+        return RedirectResponse(url="/app/login", status_code=303)
+    return _render_client_project_page(
+        store=store,
+        user=user,
+        project_id=project_id,
+    )
+
+
+@app.post("/app/projects/{project_id}/members", response_class=HTMLResponse)
+def client_project_members_update(
+    request: Request,
+    project_id: int,
+    member_email: str = Form(...),
+    role: str = Form("manager"),
+) -> HTMLResponse:
+    store = _client_portal_store()
+    user = _client_user_from_request(request, store=store)
+    if user is None:
+        return RedirectResponse(url="/app/login", status_code=303)
+    project = store.get_project_for_user(user_id=int(user["id"]), project_id=project_id)
+    if project is None:
+        return _render_client_project_page(
+            store=store,
+            user=user,
+            project_id=project_id,
+            message="Project not found.",
+            status_code=404,
+        )
+    if str(project.get("my_role", "read_only")) != "owner":
+        return _render_client_project_page(
+            store=store,
+            user=user,
+            project_id=project_id,
+            message="Only owner can manage roles.",
+            status_code=403,
+        )
+    ok, message = store.upsert_project_member(
+        owner_user_id=int(user["id"]),
+        project_id=project_id,
+        member_email=member_email,
+        role=role,
+    )
+    return _render_client_project_page(
+        store=store,
+        user=user,
+        project_id=project_id,
+        message=message,
+        status_code=200 if ok else 400,
+    )
+
+
+@app.post("/app/projects/{project_id}/sales", response_class=HTMLResponse)
+def client_project_sales_submit(
+    request: Request,
+    project_id: int,
+    period_date: str = Form(""),
+    impressions: int = Form(0),
+    clicks: int = Form(0),
+    leads: int = Form(0),
+    sales: int = Form(0),
+    revenue: float = Form(0.0),
+    ad_cost: float = Form(0.0),
+    notes: str = Form(""),
+) -> HTMLResponse:
+    store = _client_portal_store()
+    user = _client_user_from_request(request, store=store)
+    if user is None:
+        return RedirectResponse(url="/app/login", status_code=303)
+    project = store.get_project_for_user(user_id=int(user["id"]), project_id=project_id)
+    if project is None:
+        return _render_client_project_page(
+            store=store,
+            user=user,
+            project_id=project_id,
+            message="Project not found.",
+            status_code=404,
+        )
+    if not can_write_project(str(project.get("my_role", "read_only"))):
+        return _render_client_project_page(
+            store=store,
+            user=user,
+            project_id=project_id,
+            message="Only owner/manager can add sales metrics.",
+            status_code=403,
+        )
+    ok, message, _row_id = store.record_sales_metrics(
+        project_id=project_id,
+        period_date=period_date,
+        impressions=max(0, int(impressions)),
+        clicks=max(0, int(clicks)),
+        leads=max(0, int(leads)),
+        sales=max(0, int(sales)),
+        revenue=max(0.0, float(revenue)),
+        ad_cost=max(0.0, float(ad_cost)),
+        notes=notes,
+    )
+    return _render_client_project_page(
+        store=store,
+        user=user,
+        project_id=project_id,
+        message=message,
+        status_code=200 if ok else 400,
+    )
+
+
+@app.post("/app/projects/{project_id}/generate", response_class=HTMLResponse)
+def client_project_generate(
+    request: Request,
+    project_id: int,
+    transcript: str = Form(...),
+    provider: str = Form("heuristic"),
+    model: str = Form("gpt-4o-mini"),
+    days: int = Form(14),
+    top_k_assets: int = Form(0),
+    score_threshold: float = Form(0),
+    tone: str = Form("direct and strategic"),
+    pipeline_profile: str = Form("pipeline_profile.yaml"),
+    output_dir: str = Form(""),
+    queue_platforms: str = Form(""),
+    queue_process_once: str | None = Form(default=None),
+) -> HTMLResponse:
+    store = _client_portal_store()
+    user = _client_user_from_request(request, store=store)
+    if user is None:
+        return RedirectResponse(url="/app/login", status_code=303)
+    project = store.get_project_for_user(user_id=int(user["id"]), project_id=project_id)
+    if project is None:
+        return _render_client_project_page(
+            store=store,
+            user=user,
+            project_id=project_id,
+            message="Project not found.",
+            status_code=404,
+        )
+    if not can_write_project(str(project.get("my_role", "read_only"))):
+        return _render_client_project_page(
+            store=store,
+            user=user,
+            project_id=project_id,
+            message="Only owner/manager can run generation for a project.",
+            status_code=403,
+        )
+
+    provider_value = provider if provider in ("heuristic", "openai") else "heuristic"
+    base_output_dir = output_dir.strip() or f"output/client_projects/{project_id}"
+    queue_db = str(Path(base_output_dir) / "publish_queue.db")
+    queue_log = str(Path(base_output_dir) / "publish_queue.log")
+
+    payload = GeneratePayload(
+        transcript=transcript,
+        provider=provider_value,
+        model=model,
+        days=max(1, int(days)),
+        brand=str(project.get("name", "Project")).strip() or "Project",
+        audience=str(project.get("niche", "")).strip() or "SMBs and creators",
+        tone=tone.strip() or "direct and strategic",
+        lead_offer=str(project.get("lead_offer", "")).strip() or "AI Content Engine checklist",
+        output_dir=base_output_dir,
+        pipeline_profile=pipeline_profile.strip() or "pipeline_profile.yaml",
+        top_k_assets=max(0, int(top_k_assets)),
+        score_threshold=max(0.0, float(score_threshold)),
+        publish_buffer=False,
+        publish_telegram=False,
+        publish_live=False,
+        queue_platforms=queue_platforms.strip(),
+        queue_db=queue_db,
+        queue_log=queue_log,
+        queue_max_attempts=5,
+        queue_limit=50,
+        queue_batch_size=20,
+        queue_rate_limit_per_second=0.0,
+        queue_retry_base_seconds=5,
+        queue_retry_max_seconds=300,
+        queue_process_once=queue_process_once is not None and queue_process_once != "",
+        orchestration_provider="auto",
+    )
+    try:
+        report = _run_generation(payload)
+        output_json = report.get("output_paths", {}).get("json", "")
+        message = (
+            "Generation done: "
+            f"assets={report.get('assets_count', 0)}, "
+            f"active={report.get('active_assets_count', 0)}, "
+            f"output={output_json}"
+        )
+        status_code = 200
+    except (ValueError, RuntimeError) as exc:
+        message = f"Generation error: {exc}"
+        status_code = 400
+
+    return _render_client_project_page(
+        store=store,
+        user=user,
+        project_id=project_id,
+        message=message,
+        status_code=status_code,
     )
 
 
