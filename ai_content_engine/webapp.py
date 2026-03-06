@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from .admin_auth import require_admin_auth
 from .client_portal import (
     DEFAULT_CLIENT_PORTAL_DB,
+    PLAN_CATALOG,
     ClientPortalStore,
     can_write_project,
     resolve_client_portal_db_path,
@@ -867,6 +868,7 @@ def _render_client_dashboard_html(
     projects: list[dict[str, Any]],
     portfolio_summary: dict[str, Any],
     onboarding_status: dict[str, Any],
+    subscription_status: dict[str, Any],
     message: str = "",
 ) -> str:
     rows = []
@@ -931,6 +933,35 @@ def _render_client_dashboard_html(
         f"<tbody>{onboarding_table}</tbody></table>"
         "</div>"
     )
+    current_plan = str(subscription_status.get("plan", "starter"))
+    generation_used = int(subscription_status.get("generation_used_this_month", 0))
+    generation_limit = int(subscription_status.get("monthly_generation_limit", 0))
+    owned_projects = int(subscription_status.get("owned_project_count", 0))
+    project_limit = int(subscription_status.get("project_limit", 0))
+    plan_options_html = "".join(
+        (
+            f"<option value='{html.escape(plan_key)}' "
+            f"{'selected' if plan_key == current_plan else ''}>"
+            f"{html.escape(plan_key)} (projects={plan_config['project_limit']}, "
+            f"generation/mo={plan_config['monthly_generation_limit']})"
+            "</option>"
+        )
+        for plan_key, plan_config in PLAN_CATALOG.items()
+    )
+    subscription_html = (
+        "<div style='border:1px solid #d9d9d9;border-radius:6px;padding:10px;background:#fafafa;margin:14px 0;'>"
+        "<h2 style='margin-top:0;'>Plan & limits</h2>"
+        f"<p>Current plan: <b>{html.escape(current_plan)}</b> | status: "
+        f"<b>{html.escape(str(subscription_status.get('status', 'active')))}</b></p>"
+        f"<p>Projects used: <b>{owned_projects}/{project_limit}</b> | "
+        f"Generation this month: <b>{generation_used}/{generation_limit}</b></p>"
+        "<form method='post' action='/app/billing/update'>"
+        "<label>Change plan</label>"
+        f"<select name='plan'>{plan_options_html}</select>"
+        "<button type='submit'>Update plan</button>"
+        "</form>"
+        "</div>"
+    )
     return f"""
 <!doctype html>
 <html>
@@ -956,6 +987,7 @@ def _render_client_dashboard_html(
     <p><a href="/">Generator</a> | <a href="/admin">Admin</a> | <a href="/app/logout">Logout</a></p>
     {message_html}
     {onboarding_summary_html}
+    {subscription_html}
     <h2>Portfolio sales dashboard</h2>
     {sales_cards}
     <h2>Create project</h2>
@@ -1103,6 +1135,7 @@ def _render_client_project_html(
     sales_summary: dict[str, Any],
     sales_entries: list[dict[str, Any]],
     project_runs: list[dict[str, Any]],
+    subscription_status: dict[str, Any],
     message: str = "",
 ) -> str:
     role = str(project.get("my_role", "read_only"))
@@ -1155,6 +1188,19 @@ def _render_client_project_html(
         "</div>"
         if message
         else ""
+    )
+    plan_name = html.escape(str(subscription_status.get("plan", "starter")))
+    plan_projects = int(subscription_status.get("owned_project_count", 0))
+    plan_project_limit = int(subscription_status.get("project_limit", 0))
+    plan_generation_used = int(subscription_status.get("generation_used_this_month", 0))
+    plan_generation_limit = int(subscription_status.get("monthly_generation_limit", 0))
+    plan_box_html = (
+        "<div style='border:1px solid #d9d9d9;border-radius:6px;padding:10px;background:#fafafa;margin:14px 0;'>"
+        "<h2 style='margin-top:0;'>Plan guardrails</h2>"
+        f"<p>Plan: <b>{plan_name}</b> | projects: <b>{plan_projects}/{plan_project_limit}</b> | "
+        f"generation this month: <b>{plan_generation_used}/{plan_generation_limit}</b></p>"
+        "<p><a href='/app/dashboard'>Upgrade or change plan</a></p>"
+        "</div>"
     )
 
     member_form_html = (
@@ -1287,6 +1333,7 @@ def _render_client_project_html(
     </p>
     <p><a href="/app/dashboard">Back to dashboard</a> | <a href="/app/logout">Logout</a></p>
     {message_html}
+    {plan_box_html}
 
     <div class="section">
       <h2>Project summary</h2>
@@ -1370,6 +1417,10 @@ def _render_client_project_page(
     sales_summary = store.project_sales_summary(project_id=project_id)
     sales_entries = store.list_sales_metrics(project_id=project_id, limit=50)
     project_runs = store.list_project_runs(project_id=project_id, limit=20)
+    subscription_status = store.get_subscription(user_id=int(user["id"]))
+    can_create_project_ok, _reason, subscription_plus = store.can_create_project(user_id=int(user["id"]))
+    subscription_status = {**subscription_status, **subscription_plus}
+    subscription_status["can_create_project"] = can_create_project_ok
     return HTMLResponse(
         _render_client_project_html(
             user=user,
@@ -1378,6 +1429,7 @@ def _render_client_project_page(
             sales_summary=sales_summary,
             sales_entries=sales_entries,
             project_runs=project_runs,
+            subscription_status=subscription_status,
             message=message,
         ),
         status_code=status_code,
@@ -1429,6 +1481,33 @@ def client_onboarding_create_starter(
         _render_client_onboarding_html(
             user=user,
             onboarding_status=onboarding_status,
+            message=message,
+        ),
+        status_code=200 if ok else 400,
+    )
+
+
+@app.post("/app/billing/update", response_class=HTMLResponse)
+def client_billing_update(
+    request: Request,
+    plan: str = Form("starter"),
+) -> HTMLResponse:
+    store = _client_portal_store()
+    user = _client_user_from_request(request, store=store)
+    if user is None:
+        return RedirectResponse(url="/app/login", status_code=303)
+    ok, message = store.set_subscription_plan(user_id=int(user["id"]), plan=plan)
+    projects = store.list_accessible_projects(user_id=int(user["id"]), limit=100)
+    portfolio_summary = store.portfolio_sales_summary(user_id=int(user["id"]))
+    onboarding_status = store.onboarding_status(user_id=int(user["id"]))
+    _can_create, _reason, subscription_status = store.can_create_project(user_id=int(user["id"]))
+    return HTMLResponse(
+        _render_client_dashboard_html(
+            user=user,
+            projects=projects,
+            portfolio_summary=portfolio_summary,
+            onboarding_status=onboarding_status,
+            subscription_status=subscription_status,
             message=message,
         ),
         status_code=200 if ok else 400,
@@ -1517,12 +1596,14 @@ def client_dashboard(request: Request) -> HTMLResponse:
     projects = store.list_accessible_projects(user_id=int(user["id"]), limit=100)
     portfolio_summary = store.portfolio_sales_summary(user_id=int(user["id"]))
     onboarding_status = store.onboarding_status(user_id=int(user["id"]))
+    _can_create, _reason, subscription_status = store.can_create_project(user_id=int(user["id"]))
     return HTMLResponse(
         _render_client_dashboard_html(
             user=user,
             projects=projects,
             portfolio_summary=portfolio_summary,
             onboarding_status=onboarding_status,
+            subscription_status=subscription_status,
         )
     )
 
@@ -1548,12 +1629,14 @@ def client_create_project(
     projects = store.list_accessible_projects(user_id=int(user["id"]), limit=100)
     portfolio_summary = store.portfolio_sales_summary(user_id=int(user["id"]))
     onboarding_status = store.onboarding_status(user_id=int(user["id"]))
+    _can_create, _reason, subscription_status = store.can_create_project(user_id=int(user["id"]))
     return HTMLResponse(
         _render_client_dashboard_html(
             user=user,
             projects=projects,
             portfolio_summary=portfolio_summary,
             onboarding_status=onboarding_status,
+            subscription_status=subscription_status,
             message=message,
         ),
         status_code=200 if ok else 400,
@@ -1708,6 +1791,17 @@ def client_project_generate(
             user=user,
             project_id=project_id,
             message="Only owner/manager can run generation for a project.",
+            status_code=403,
+        )
+    can_run_generation, generation_reason, _subscription = store.can_run_generation(
+        user_id=int(user["id"])
+    )
+    if not can_run_generation:
+        return _render_client_project_page(
+            store=store,
+            user=user,
+            project_id=project_id,
+            message=generation_reason or "Generation limit reached.",
             status_code=403,
         )
 

@@ -140,6 +140,20 @@ CLIENT_PORTAL_DB=output/client_portal.db
 - **One-project generation flow** (контент запускається в контексті конкретного клієнтського проєкту)
 - **Onboarding 1-2-3** (create project -> first generation -> first sales metric, з прогресом)
 
+### Monetization basics (plans & limits)
+
+Додано базові тарифні плани, щоб MVP був готовий до комерціалізації:
+
+- `starter` — до 3 проєктів, до 30 генерацій/місяць
+- `pro` — до 15 проєктів, до 250 генерацій/місяць
+- `agency` — до 100 проєктів, до 2000 генерацій/місяць
+
+У dashboard є блок **Plan & limits** з:
+
+- поточним планом
+- лімітами (projects / monthly generation)
+- кнопкою зміни плану (MVP billing simulation)
+
 ## Адмін-панель MVP
 
 Після запуску webapp відкрий:

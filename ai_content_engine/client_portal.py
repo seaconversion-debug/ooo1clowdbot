@@ -13,6 +13,11 @@ PASSWORD_HASH_SCHEME = "pbkdf2_sha256"
 PASSWORD_HASH_ITERATIONS = 200_000
 PROJECT_ROLES = ("owner", "manager", "read_only")
 PROJECT_WRITE_ROLES = {"owner", "manager"}
+PLAN_CATALOG: dict[str, dict[str, int]] = {
+    "starter": {"project_limit": 3, "monthly_generation_limit": 30},
+    "pro": {"project_limit": 15, "monthly_generation_limit": 250},
+    "agency": {"project_limit": 100, "monthly_generation_limit": 2_000},
+}
 
 
 def _utc_now() -> dt.datetime:
@@ -183,6 +188,21 @@ class ClientPortalStore:
 
         CREATE INDEX IF NOT EXISTS idx_client_project_runs_user
         ON client_project_runs(user_id, id DESC);
+
+        CREATE TABLE IF NOT EXISTS client_subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL UNIQUE,
+            plan TEXT NOT NULL CHECK (plan IN ('starter', 'pro', 'agency')),
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'cancelled')),
+            project_limit INTEGER NOT NULL,
+            monthly_generation_limit INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES client_users(id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_client_subscriptions_plan_status
+        ON client_subscriptions(plan, status);
         """
         with self._connect() as conn:
             conn.executescript(schema)
@@ -223,7 +243,23 @@ class ClientPortalStore:
                     """,
                     (normalized_email, password_hash, now, now),
                 )
-            return True, "Account created.", int(cursor.lastrowid)
+                user_id = int(cursor.lastrowid)
+                starter = PLAN_CATALOG["starter"]
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO client_subscriptions (
+                        user_id, plan, status, project_limit, monthly_generation_limit, created_at, updated_at
+                    ) VALUES (?, 'starter', 'active', ?, ?, ?, ?)
+                    """,
+                    (
+                        user_id,
+                        int(starter["project_limit"]),
+                        int(starter["monthly_generation_limit"]),
+                        now,
+                        now,
+                    ),
+                )
+            return True, "Account created.", user_id
         except sqlite3.IntegrityError:
             return False, "This email is already registered.", None
 
@@ -301,6 +337,9 @@ class ClientPortalStore:
         clean_name = name.strip()
         if len(clean_name) < 2:
             return False, "Project name must be at least 2 characters.", None
+        allowed, reason, _subscription = self.can_create_project(user_id=user_id)
+        if not allowed:
+            return False, reason or "Project limit reached.", None
 
         now = _iso(_utc_now())
         with self._connect() as conn:
@@ -378,6 +417,129 @@ class ClientPortalStore:
     def list_projects(self, *, user_id: int, limit: int = 30) -> list[dict[str, Any]]:
         # Backward-compatible alias kept for earlier webapp code.
         return self.list_accessible_projects(user_id=user_id, limit=limit)
+
+    def _ensure_default_subscription(self, *, conn: sqlite3.Connection, user_id: int) -> None:
+        now = _iso(_utc_now())
+        starter = PLAN_CATALOG["starter"]
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO client_subscriptions (
+                user_id, plan, status, project_limit, monthly_generation_limit, created_at, updated_at
+            ) VALUES (?, 'starter', 'active', ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                int(starter["project_limit"]),
+                int(starter["monthly_generation_limit"]),
+                now,
+                now,
+            ),
+        )
+
+    @staticmethod
+    def _month_range_utc(now: dt.datetime | None = None) -> tuple[str, str]:
+        value = now or _utc_now()
+        start = value.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        if start.month == 12:
+            end = start.replace(year=start.year + 1, month=1)
+        else:
+            end = start.replace(month=start.month + 1)
+        return _iso(start), _iso(end)
+
+    def get_subscription(self, *, user_id: int) -> dict[str, Any]:
+        month_start, month_end = self._month_range_utc()
+        with self._connect() as conn:
+            self._ensure_default_subscription(conn=conn, user_id=user_id)
+            row = conn.execute(
+                """
+                SELECT user_id, plan, status, project_limit, monthly_generation_limit, created_at, updated_at
+                FROM client_subscriptions
+                WHERE user_id=?
+                LIMIT 1
+                """,
+                (user_id,),
+            ).fetchone()
+            runs_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM client_project_runs
+                WHERE user_id=? AND created_at >= ? AND created_at < ?
+                """,
+                (user_id, month_start, month_end),
+            ).fetchone()
+        generation_used = int(runs_row["cnt"]) if runs_row is not None else 0
+        monthly_generation_limit = int(row["monthly_generation_limit"]) if row is not None else 0
+        return {
+            "user_id": user_id,
+            "plan": str(row["plan"]) if row is not None else "starter",
+            "status": str(row["status"]) if row is not None else "active",
+            "project_limit": int(row["project_limit"]) if row is not None else 0,
+            "monthly_generation_limit": monthly_generation_limit,
+            "generation_used_this_month": generation_used,
+            "generation_remaining_this_month": max(0, monthly_generation_limit - generation_used),
+            "month_start": month_start,
+            "month_end": month_end,
+            "created_at": str(row["created_at"]) if row is not None else "",
+            "updated_at": str(row["updated_at"]) if row is not None else "",
+        }
+
+    def set_subscription_plan(self, *, user_id: int, plan: str) -> tuple[bool, str]:
+        normalized_plan = plan.strip().lower()
+        if normalized_plan not in PLAN_CATALOG:
+            supported = ", ".join(sorted(PLAN_CATALOG))
+            return False, f"Unsupported plan '{plan}'. Supported: {supported}"
+        config = PLAN_CATALOG[normalized_plan]
+        now = _iso(_utc_now())
+        with self._connect() as conn:
+            self._ensure_default_subscription(conn=conn, user_id=user_id)
+            conn.execute(
+                """
+                UPDATE client_subscriptions
+                SET plan=?, status='active', project_limit=?, monthly_generation_limit=?, updated_at=?
+                WHERE user_id=?
+                """,
+                (
+                    normalized_plan,
+                    int(config["project_limit"]),
+                    int(config["monthly_generation_limit"]),
+                    now,
+                    user_id,
+                ),
+            )
+        return True, f"Plan updated to '{normalized_plan}'."
+
+    def can_create_project(self, *, user_id: int) -> tuple[bool, str | None, dict[str, Any]]:
+        subscription = self.get_subscription(user_id=user_id)
+        if subscription["status"] != "active":
+            return False, "Subscription is not active.", subscription
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM client_projects WHERE user_id=?",
+                (user_id,),
+            ).fetchone()
+        owned_project_count = int(row["cnt"]) if row is not None else 0
+        limit = int(subscription["project_limit"])
+        if owned_project_count >= limit:
+            return (
+                False,
+                f"Project limit reached ({owned_project_count}/{limit}). Upgrade plan to add more projects.",
+                {**subscription, "owned_project_count": owned_project_count},
+            )
+        return True, None, {**subscription, "owned_project_count": owned_project_count}
+
+    def can_run_generation(self, *, user_id: int) -> tuple[bool, str | None, dict[str, Any]]:
+        subscription = self.get_subscription(user_id=user_id)
+        if subscription["status"] != "active":
+            return False, "Subscription is not active.", subscription
+        used = int(subscription["generation_used_this_month"])
+        limit = int(subscription["monthly_generation_limit"])
+        if used >= limit:
+            return (
+                False,
+                f"Monthly generation limit reached ({used}/{limit}). Upgrade plan to continue.",
+                subscription,
+            )
+        return True, None, subscription
 
     def get_project_for_user(
         self,

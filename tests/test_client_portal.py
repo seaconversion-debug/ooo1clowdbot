@@ -46,6 +46,12 @@ class ClientPortalTests(unittest.TestCase):
         self.assertGreaterEqual(len(projects), 1)
         return int(projects[0]["id"])
 
+    def _user_id_for_email(self, email: str) -> int:
+        store = ClientPortalStore(self.db_path)
+        user = store.get_user_by_email(email=email)
+        self.assertIsNotNone(user)
+        return int(user["id"])
+
     def test_dashboard_requires_login(self) -> None:
         response = self.client.get("/app/dashboard", follow_redirects=False)
         self.assertEqual(response.status_code, 303)
@@ -246,6 +252,64 @@ class ClientPortalTests(unittest.TestCase):
         self.assertEqual(completed.status_code, 200)
         self.assertIn("100% complete", completed.text)
         self.assertIn("Onboarding completed.", completed.text)
+
+    def test_starter_plan_project_limit_and_upgrade(self) -> None:
+        user = TestClient(app)
+        self._register(user, "plan-owner@example.com")
+        for idx in range(3):
+            response = user.post(
+                "/app/projects",
+                data={"name": f"Project {idx+1}", "niche": "retail", "lead_offer": "sample"},
+            )
+            self.assertEqual(response.status_code, 200)
+
+        blocked = user.post(
+            "/app/projects",
+            data={"name": "Project 4", "niche": "retail", "lead_offer": "sample"},
+        )
+        self.assertEqual(blocked.status_code, 400)
+        self.assertIn("Project limit reached", blocked.text)
+
+        upgraded = user.post("/app/billing/update", data={"plan": "pro"})
+        self.assertEqual(upgraded.status_code, 200)
+        self.assertIn("Plan updated to &#x27;pro&#x27;.", upgraded.text)
+
+        after_upgrade = user.post(
+            "/app/projects",
+            data={"name": "Project 4", "niche": "retail", "lead_offer": "sample"},
+        )
+        self.assertEqual(after_upgrade.status_code, 200)
+        self.assertIn("Project 4", after_upgrade.text)
+
+    def test_generation_limit_enforced_for_starter_plan(self) -> None:
+        user = TestClient(app)
+        self._register(user, "quota-owner@example.com")
+        user.post(
+            "/app/projects",
+            data={"name": "Quota Project", "niche": "wellness", "lead_offer": "audit"},
+        )
+        project_id = self._project_id_for_email("quota-owner@example.com")
+        user_id = self._user_id_for_email("quota-owner@example.com")
+
+        store = ClientPortalStore(self.db_path)
+        for _ in range(30):
+            store.record_project_run(
+                project_id=project_id,
+                user_id=user_id,
+                output_json_path="output/demo/content_plan.json",
+                assets_count=10,
+                active_assets_count=8,
+            )
+
+        blocked = user.post(
+            f"/app/projects/{project_id}/generate",
+            data={
+                "transcript": "Transcript for blocked generation.",
+                "provider": "heuristic",
+            },
+        )
+        self.assertEqual(blocked.status_code, 403)
+        self.assertIn("Monthly generation limit reached", blocked.text)
 
 
 if __name__ == "__main__":
